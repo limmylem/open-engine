@@ -9,11 +9,13 @@ declare global {
   }
 }
 
-const KEY = 'open-engine.bench.v1';
+// Sprint 2 benches carry the engine; a Sprint 1 bench (v1) still loads, with the kit laid out beside it.
+const KEY = 'open-engine.bench.v2';
+const OLD_KEY = 'open-engine.bench.v1';
 
 function fromLocal(): Saved | null {
   try {
-    const s = localStorage.getItem(KEY);
+    const s = localStorage.getItem(KEY) ?? localStorage.getItem(OLD_KEY);
     return s ? (JSON.parse(s) as Saved) : null;
   } catch {
     return null;
@@ -35,7 +37,8 @@ setInterval(persist, 4000);
 document.addEventListener('visibilitychange', persist);
 
 function start(data: unknown) {
-  const hot = data && (data as Saved).v === 1 ? (data as Saved) : null;
+  const v = data && (data as Saved).v;
+  const hot = v === 1 || v === 2 ? (data as Saved) : null;
   createRoot(document.getElementById('root')!).render(<App boot={hot ?? fromLocal()} />);
 }
 

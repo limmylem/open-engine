@@ -5,9 +5,9 @@
 
 | | |
 |---|---|
-| **Document version** | 1.1 |
+| **Document version** | 1.2 |
 | **Date** | 2026-12-13 |
-| **Status** | Sprint 1 built: Phase 0 and the start of Phase 1 (see section 42). |
+| **Status** | Sprint 2 built: you can build and run a single-cylinder engine from parts, with a tutorial (see section 42). |
 | **Scope** | Whole product: from an empty 3D bench to a 1.0 release and beyond |
 
 ---
@@ -65,7 +65,7 @@
 39. [Risk register](#39-risk-register)
 40. [Effort and timeline](#40-effort-and-timeline)
 41. [Open decisions](#41-open-decisions)
-42. [Immediate next steps (Sprint 1)](#42-immediate-next-steps-sprint-1)
+42. [Immediate next steps (Sprints 1 and 2)](#42-immediate-next-steps-sprints-1-and-2)
 
 **Appendices**
 
@@ -1381,7 +1381,7 @@ These need an answer from the project owner; each has a recommended default.
 | Name | "Open Engine" (the repository name); "Firing Order" was the first placeholder | Confirm before Stage G |
 | Bench wood | Maple / oak / beech | Maple butcher block |
 
-## 42. Immediate next steps (Sprint 1)
+## 42. Immediate next steps (Sprints 1 and 2)
 
 When building starts, the first sprint covers Phase 0 and the start of Phase 1:
 
@@ -1406,7 +1406,31 @@ Every item above is built, and the demo goes further than planned: ten pieces of
   - Both are recorded in `docs/adr/0001` with the conditions for revisiting them.
 - **The contact and rotation integrator is recorded in `docs/adr/0002`.**
 
-**Sprint 2 (next):** finish Phase 1 (screenshot baselines, lamp and time-of-day controls, a measuring tape), then start Phase 2 (snap-to-grid placement, rotate gizmo, duplicate, part search) and Phase 3 joints (revolute, prismatic, fixed) on the same XPBD loop.
+### Sprint 2 status (2026-12-13): done, re-scoped
+
+The plan for Sprint 2 was to finish Phase 1 and start Phases 2 and 3. It was re-scoped to reach the first playable engine as early as possible: **build an engine from parts, start it, run it on real physics, and learn how in a tutorial.** This pulls work forward from Phases 3, 5, 6 and 7 in a narrow form, around one engine, instead of finishing the editor phases first.
+
+- **Phase 3 (joints), in full for this engine:**
+  - weld, hinge and slider joints with motors, limits, load-dependent bearing friction, damping and a brake, solved with SHAKE projection and a block solve;
+  - validated by a pendulum, an incline slider, a 3,000 rpm crank train, and a flywheel spin-up and coast-down.
+- **Phases 5–7 (thermodynamics, combustion, the engine cycle), as one 0-D cylinder:**
+  - real gas properties, compressible valve and throttle flow, Metghalchi–Keck flame speed with a Wiebe burn, and Woschni heat loss into a two-layer wall;
+  - cold-start fuel evaporation;
+  - leapfrog energy-exact coupling to the simulated piston;
+  - validated by reversible compression, the air-standard Otto cycle, and the fired engine against Heywood's ranges for small air-cooled engines.
+- **An engine kit instead of the free-form designer:**
+  - twelve fixed parts with a build order, drag-to-fit sockets and take-off in reverse, a cutaway, an engine panel with a live p–V loop, and a guided tutorial (also in `docs/TUTORIAL.md`).
+  - The kernel side (`mech::assembly`) builds real bodies and joints, so opening it up to any bore, stroke or layout later needs no solver changes.
+- **The decisions are recorded in `docs/adr/0003`.**
+- **Deferred to Sprint 3:**
+  - Phase 1's screenshot baselines, lamp controls and measuring tape;
+  - Phase 2's snap-to-grid, rotate gizmo, duplicate and part search.
+
+**Sprint 3 (next):**
+- Make the kit parametric: bore, stroke, rod length, compression ratio, cam timing, and parts drawn from the catalog.
+- Add a second cylinder (twins: inline, V and flat), with the firing order from the crank's layout.
+- Add a governor.
+- Pick up the deferred editor work.
 
 ---
 

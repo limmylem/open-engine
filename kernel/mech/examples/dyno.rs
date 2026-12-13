@@ -9,7 +9,9 @@ fn main() {
     let loads = if loads.is_empty() { vec![6.0, 10.0, 14.0] } else { loads };
     for load in loads {
         let mut w = World::empty(1.0 / 2000.0);
-        let r = rig::build(&mut w, &RigSpec::bench_single(Vector::ZERO), true);
+        let mut spec = RigSpec::bench_single(Vector::ZERO);
+        spec.settings.wall_t = 420.0; // warmed up, as on a real dyno
+        let r = rig::build(&mut w, &spec, true);
         rig::starter(&mut w, &r, true, 40.0, 400.0);
         w.step(2000);
         rig::starter(&mut w, &r, false, 0.0, 0.0);

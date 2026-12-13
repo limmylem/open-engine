@@ -145,13 +145,94 @@ aside { background: var(--panel); overflow-y: auto; min-height: 0; }
 .card td { padding: 6px 0; color: var(--muted); border-bottom: 1px solid var(--line); }
 .card th { border-bottom: 1px solid var(--line); }
 
-/* Medium screens: inspector floats over the view. */
+
+/* Right panel tabs */
+.tabs { display: flex; gap: 4px; padding: 10px 16px 0; position: sticky; top: 0; background: var(--panel); z-index: 1; border-bottom: 1px solid var(--line); }
+.tabs button { border-radius: 8px 8px 0 0; border-bottom: 0; min-height: 36px; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+
+/* Engine kit list */
+.kit { list-style: none; margin: 8px 0 4px; padding: 0; display: grid; gap: 2px; counter-reset: kit; }
+.kit li { display: flex; align-items: center; gap: 6px; counter-increment: kit; }
+.kit li::before { content: counter(kit); width: 22px; flex: none; text-align: right; font: 600 14px var(--head); color: var(--muted); }
+.kit li.fitted::before { content: '✓'; color: #2f8f5b; }
+.kit-name { flex: 1; justify-content: flex-start; text-align: left; border-color: transparent; background: transparent; display: grid; gap: 0; padding: 4px 8px; min-height: 44px; line-height: 1.2; }
+.kit-name b { font-family: var(--head); font-size: 16px; }
+.kit-name span { font-size: 13px; color: var(--muted); }
+.kit li.fitted .kit-name span { color: #2f8f5b; }
+.kit-name:disabled { opacity: 0.6; }
+.kit li > button:not(.kit-name) { min-height: 34px; padding: 0 12px; }
+.linkish { background: none; border: 0; padding: 0; min-height: 0; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; display: inline; }
+
+/* Engine panel */
+.engine .chip.st-running { background: #2f8f5b; color: #fff; }
+.engine .chip.st-cranking { background: #d9a400; color: #1b1406; }
+.engine .chip.st-nofuel { background: var(--accent); color: #fff; }
+.build { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 14px; margin: 4px 0 10px; }
+.build .bar { flex-basis: 100%; }
+.bar { height: 6px; border-radius: 3px; background: var(--hover); overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); border-radius: 3px; transition: width 0.15s; }
+.gauges { display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: end; margin: 6px 0 12px; }
+.rpm { display: grid; grid-template-columns: auto auto; align-items: baseline; gap: 0 6px; min-width: 120px; }
+.rpm b { font: 700 44px/1 var(--head); font-variant-numeric: tabular-nums; }
+.rpm span { color: var(--muted); }
+.rpm .bar { grid-column: 1 / -1; margin-top: 6px; }
+.pw { display: grid; gap: 4px; font-size: 14px; color: var(--muted); justify-items: end; }
+.pw b { font: 700 22px var(--head); color: var(--ink); font-variant-numeric: tabular-nums; }
+.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 8px; }
+.controls .start { grid-column: 1 / -1; min-height: 48px; font-size: 18px; touch-action: none; user-select: none; -webkit-user-select: none; }
+.controls .start[aria-pressed='true'] { background: #a92c17; }
+.slider { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin: 8px 0; }
+.slider label { font-size: 14px; color: var(--muted); }
+.slider output { font-size: 14px; font-variant-numeric: tabular-nums; }
+.slider input { grid-column: 1 / -1; width: 100%; min-height: 32px; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
+.engine-facts { margin-top: 12px; }
+.engine-facts dd { font-size: 15px; }
+.pv { position: relative; }
+.pv canvas { width: 100%; height: 170px; display: block; touch-action: pan-y; }
+.pv-tip {
+  position: absolute; pointer-events: none; transform: translate(-50%, calc(-100% - 12px)); white-space: nowrap;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; font-size: 13px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2); display: grid;
+}
+.pv-tip span { color: var(--muted); }
+.more { margin-top: 8px; width: 100%; }
+.tuning { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 4px; }
+
+/* Messages and the tutorial */
+.note {
+  position: absolute; left: 50%; bottom: 72px; transform: translateX(-50%); background: var(--overlay); color: var(--ink);
+  padding: 8px 14px; border-radius: 10px; font-size: 15px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3); max-width: calc(100% - 24px); z-index: 3;
+}
+.tut {
+  position: absolute; left: 12px; top: 12px; width: 360px; max-width: calc(100% - 24px); max-height: calc(100% - 90px); overflow: auto;
+  background: var(--panel); color: var(--ink); border-radius: 12px; padding: 12px 14px 14px; z-index: 3;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.4); border: 1px solid var(--line);
+}
+.tut-head { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--muted); }
+.tut-head button { min-height: 30px; padding: 0 6px; }
+.tut h2 { margin: 2px 0 6px; font-size: 21px; }
+.tut p { margin: 0 0 10px; font-size: 15px; }
+.tut-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.tut-actions button { min-height: 36px; }
+.check { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 4px; font-size: 15px; }
+.check li { display: flex; justify-content: space-between; }
+.check li::before { content: '○'; margin-right: 8px; color: var(--muted); }
+.check li.ok::before { content: '✓'; color: #2f8f5b; }
+.check li { justify-content: flex-start; gap: 0; }
+.check li span { margin-left: auto; color: #2f8f5b; font-size: 13px; }
+
+/* Medium screens: the parts cabinet becomes a drawer over the view. */
 @media (max-width: 1180px) {
-  main { grid-template-columns: 280px minmax(0, 1fr); }
-  .inspector { position: absolute; right: 12px; top: 120px; width: 300px; max-height: calc(100% - 140px); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35); }
-  .inspector.empty { display: none; }
+  main { grid-template-columns: minmax(0, 1fr) 300px; }
   .app { position: relative; }
-  .viewpad { top: 12px; }
+  .cabinet { display: none; position: absolute; left: 0; top: 0; bottom: 0; width: 300px; z-index: 6; box-shadow: 8px 0 30px rgba(0, 0, 0, 0.35); }
+  .cabinet.open { display: block; }
+  main { position: relative; }
+  /* Above an open sheet, so you can switch sheets or close one from the same place. */
+  .sheet-tabs { display: flex; gap: 6px; position: absolute; right: 12px; bottom: 12px; z-index: 7; }
+  .sheet-tabs button { background: var(--overlay); }
+  .sheet-tabs button.on { background: var(--ink); color: var(--panel); }
+  .sheet-tabs button:not(:first-child) { display: none; }
 }
 
 /* Phones and narrow panes: both panels become bottom sheets. */
@@ -162,17 +243,29 @@ aside { background: var(--panel); overflow-y: auto; min-height: 0; }
   .readout { min-width: 0; }
   main { grid-template-columns: minmax(0, 1fr); }
   .cabinet, .inspector {
-    display: none; position: absolute; left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 62%;
+    display: none; position: absolute; left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 62%; z-index: 6;
     border: 0; border-top: 1px solid var(--line); border-radius: 14px 14px 0 0; z-index: 5; box-shadow: 0 -8px 30px rgba(0, 0, 0, 0.35);
   }
-  .cabinet.open, .inspector.open { display: block; }
-  .inspector.empty.open { display: block; }
-  .sheet-tabs { display: flex; gap: 6px; position: absolute; right: 12px; bottom: 12px; z-index: 4; }
+  .cabinet.open, .inspector.open { display: block; padding-bottom: 64px; }
+  .sheet-tabs button:not(:first-child) { display: inline-flex; }
+  .tut { top: 8px; left: 8px; max-width: calc(100% - 16px); max-height: 46%; padding: 10px 12px; }
+  .tut h2 { font-size: 18px; }
+  .tut p { font-size: 14px; }
+  .viewpad { top: auto; bottom: 64px; right: 12px; }
+  .note { bottom: 120px; }
+  /* Above an open sheet, so you can switch sheets or close one from the same place. */
+  .sheet-tabs { display: flex; gap: 6px; position: absolute; right: 12px; bottom: 12px; z-index: 7; }
   .sheet-tabs button { background: var(--overlay); }
   .sheet-tabs button.on { background: var(--ink); color: var(--panel); }
   .hud { bottom: 64px; }
   .hide-sm { display: none; }
   .hint { display: none; }
+}
+
+/* Too narrow for the readout and the view buttons side by side: stack the readout above them. */
+@media (max-width: 560px) {
+  .hud { bottom: 112px; }
+  .note { bottom: 160px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

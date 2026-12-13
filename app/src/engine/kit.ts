@@ -32,18 +32,18 @@ export interface KitPart {
 }
 
 export const KIT: KitPart[] = [
-  { slot: 0, name: 'Crankcase', material: 'alu-6061', blurb: 'Cast aluminium, with the main bearings', role: 'Bolts to the bench and holds the crankshaft in its main bearings.', tray: [-0.78, 0.2], lying: 'up' },
-  { slot: 1, name: 'Crankshaft', material: 'steel-1045', blurb: 'Forged steel, 27 mm throw, counterweighted', role: 'Turns the piston’s up-and-down push into rotation. Its throw sets the 54 mm stroke.', tray: [-0.55, 0.2], lying: 'up' },
-  { slot: 2, name: 'Flywheel', material: 'cast-iron', blurb: 'Cast iron, Ø180 mm, with a ring gear', role: 'Stores energy to carry the engine through the three strokes that make no power.', tray: [-0.32, 0.22], lying: 'up' },
-  { slot: 3, name: 'Connecting rod', material: 'steel-1045', blurb: 'Steel, 84 mm between centres', role: 'Links the piston’s wrist pin to the crank pin.', tray: [-0.1, 0.2], lying: 'flat' },
-  { slot: 4, name: 'Cylinder', material: 'alu-6061', blurb: 'Finned aluminium barrel, 68 mm bore', role: 'The bore the piston slides in. Its fins shed heat to the air.', tray: [0.08, 0.2], lying: 'up' },
-  { slot: 5, name: 'Piston', material: 'alu-6061', blurb: 'Aluminium, Ø68 mm, with rings and wrist pin', role: 'Seals the bore. Gas pressure on its crown drives the engine.', tray: [0.25, 0.2], lying: 'up' },
-  { slot: 6, name: 'Cylinder head', material: 'alu-6061', blurb: 'Combustion chamber, two valves, cam drive', role: 'Closes the cylinder (8.5 : 1 compression) and opens the valves in time with the crank.', tray: [-0.76, 0.4], lying: 'up' },
-  { slot: 7, name: 'Spark plug', material: 'steel-1045', blurb: '14 mm thread, fires 20° before TDC', role: 'Lights the compressed mixture near the top of the compression stroke.', tray: [-0.6, 0.4], lying: 'side' },
-  { slot: 8, name: 'Carburettor', material: 'alu-6061', blurb: 'Float bowl, throttle, choke, air filter', role: 'Meters petrol into the air the engine breathes. The throttle sets how much.', tray: [-0.46, 0.4], lying: 'up' },
-  { slot: 9, name: 'Exhaust & muffler', material: 'steel-1045', blurb: 'Steel header and silencer', role: 'Carries the burned gas away, with a little back pressure.', tray: [-0.27, 0.4], lying: 'side' },
-  { slot: 10, name: 'Fuel tank', material: 'steel-1045', blurb: '2 kg of petrol (about 2.7 litres)', role: 'Feeds petrol to the carburettor by gravity.', tray: [-0.04, 0.42], lying: 'up' },
-  { slot: 11, name: 'Starter motor', material: 'steel-1045', blurb: 'Electric, 40 N·m at the crank, to 400 rpm', role: 'Spins the engine over through the flywheel’s ring gear until it fires.', tray: [0.2, 0.4], lying: 'side' },
+  { slot: 0, name: 'Crankcase', material: 'alu-6061', blurb: 'Cast aluminium, with the main bearings', role: 'Bolts to the bench and holds the crankshaft in its main bearings.', tray: [-0.3, 0.08], lying: 'up' },
+  { slot: 1, name: 'Crankshaft', material: 'steel-1045', blurb: 'Forged steel, 27 mm throw, counterweighted', role: 'Turns the piston’s up-and-down push into rotation. Its throw sets the 54 mm stroke.', tray: [-0.1, 0.08], lying: 'up' },
+  { slot: 2, name: 'Flywheel', material: 'cast-iron', blurb: 'Cast iron, Ø180 mm, with a ring gear', role: 'Stores energy to carry the engine through the three strokes that make no power.', tray: [0.3, 0.1], lying: 'up' },
+  { slot: 3, name: 'Connecting rod', material: 'steel-1045', blurb: 'Steel, 84 mm between centres', role: 'Links the piston’s wrist pin to the crank pin.', tray: [0.09, 0.06], lying: 'flat' },
+  { slot: 4, name: 'Cylinder', material: 'alu-6061', blurb: 'Finned aluminium barrel, 68 mm bore', role: 'The bore the piston slides in. Its fins shed heat to the air.', tray: [-0.31, 0.27], lying: 'up' },
+  { slot: 5, name: 'Piston', material: 'alu-6061', blurb: 'Aluminium, Ø68 mm, with rings and wrist pin', role: 'Seals the bore. Gas pressure on its crown drives the engine.', tray: [-0.15, 0.27], lying: 'up' },
+  { slot: 6, name: 'Cylinder head', material: 'alu-6061', blurb: 'Combustion chamber, two valves, cam drive', role: 'Closes the cylinder (8.5 : 1 compression) and opens the valves in time with the crank.', tray: [0.02, 0.27], lying: 'up' },
+  { slot: 7, name: 'Spark plug', material: 'steel-1045', blurb: '14 mm thread, fires 20° before TDC', role: 'Lights the compressed mixture near the top of the compression stroke.', tray: [0.16, 0.25], lying: 'side' },
+  { slot: 8, name: 'Carburettor', material: 'alu-6061', blurb: 'Float bowl, throttle, choke, air filter', role: 'Meters petrol into the air the engine breathes. The throttle sets how much.', tray: [-0.27, 0.44], lying: 'up' },
+  { slot: 9, name: 'Exhaust & muffler', material: 'steel-1045', blurb: 'Steel header and silencer', role: 'Carries the burned gas away, with a little back pressure.', tray: [-0.06, 0.44], lying: 'side' },
+  { slot: 10, name: 'Fuel tank', material: 'steel-1045', blurb: '2 kg of petrol (about 2.7 litres)', role: 'Feeds petrol to the carburettor by gravity.', tray: [0.15, 0.45], lying: 'up' },
+  { slot: 11, name: 'Starter motor', material: 'steel-1045', blurb: 'Electric, 40 N·m at the crank, to 400 rpm', role: 'Spins the engine over through the flywheel’s ring gear until it fires.', tray: [0.34, 0.29], lying: 'side' },
 ];
 
 export interface SlotGeo {
@@ -176,6 +176,10 @@ export interface GasState {
   };
   struck: boolean;
   ambient: number;
+  /** Temperature of the cylinder and head castings, K (the walls' skin is `wall`). */
+  bulk: number;
+  /** Share of the carburettor's petrol that evaporates (the rest wets cold port walls). */
+  vaporised: number;
 }
 
 export function decodeState(v: number[]): EngineState | null {
@@ -207,6 +211,8 @@ export function decodeState(v: number[]): EngineState | null {
       },
       struck: g[51] !== 0,
       ambient: g[52],
+      bulk: g[53],
+      vaporised: g[54],
     },
   };
 }

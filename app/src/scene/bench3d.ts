@@ -8,6 +8,9 @@ import type { PartSpec, Units } from '../parts/catalog';
 import { CadCamera, type CamState } from './camera';
 import { CUTAWAY_SLOTS, standMark } from './engine';
 import { disposeObject, materialsOf, partMesh } from './parts';
+
+/** Engine parts that move once fitted: they turn about (or slide across) the crank axis. */
+const MOVING_SLOTS: number[] = [SLOT.crankshaft, SLOT.flywheel, SLOT.rod, SLOT.piston];
 import { buildGrid, buildWorkshop } from './workshop';
 
 /** Where a held part would go if let go now. */
@@ -19,7 +22,7 @@ export interface SnapHint {
 export interface ViewCallbacks {
   select(uid: number | null): void;
   /** While a part is held: its socket on the engine if it is close enough to fit there. */
-  snap?(uid: number, at: THREE.Vector3): SnapHint | null;
+  snap?(uid: number, hand: THREE.Vector3, aim: THREE.Ray | null): SnapHint | null;
   /** The part was let go over its socket. */
   fit?(uid: number): void;
 }
@@ -41,7 +44,17 @@ interface Pending {
   y: number;
 }
 
-export const DEFAULT_CAM: CamState = { target: [0.05, 0.9, -0.05], r: 1.5, theta: 0.38, phi: 0.62 };
+/** Looking over the engine stand and the kit laid out in front of it. */
+export const DEFAULT_CAM: CamState = { target: [0.02, 0.95, 0.1], r: 1.3, theta: 0.32, phi: 0.66 };
+
+/** The kit view for a viewport of this shape: on narrow screens, swing round to face the kit
+ *  square on and step back until its whole width fits. */
+function kitView(aspect: number, fovDeg: number): CamState {
+  if (aspect >= 1.2) return structuredClone(DEFAULT_CAM);
+  const halfW = 0.42 / (Math.tan(THREE.MathUtils.degToRad(fovDeg / 2)) * aspect);
+  const turn = THREE.MathUtils.clamp((aspect - 0.5) / 0.6, 0, 1);
+  return { target: [0.02 * turn, 0.95, 0.12], r: Math.max(DEFAULT_CAM.r, halfW), theta: DEFAULT_CAM.theta * turn, phi: DEFAULT_CAM.phi + 0.12 * (1 - turn) };
+}
 
 export class Bench3D {
   readonly renderer: THREE.WebGLRenderer;
@@ -63,7 +76,7 @@ export class Bench3D {
   private pointers = new Map<number, { x: number; y: number }>();
   private mode: 'none' | 'orbit' | 'pan' | 'grab' | 'pending' = 'none';
   private pending: Pending | null = null;
-  private grab: { view: PartView; local: THREE.Vector3; height: number; vertical: boolean; target: THREE.Vector3 } | null = null;
+  private grab: { view: PartView; local: THREE.Vector3; height: number; vertical: boolean; target: THREE.Vector3; turn: THREE.Plane | null; aim: THREE.Ray | null } | null = null;
   private pinch = 0;
   private downAt = { x: 0, y: 0, moved: false };
   private fixedDown: number | null = null;
@@ -131,6 +144,11 @@ export class Bench3D {
     el.addEventListener('contextmenu', (e) => e.preventDefault());
     new ResizeObserver(() => this.resize()).observe(host);
     this.resize();
+    if (!cam) {
+      // A first visit: frame the kit for this screen, without a fly-in.
+      this.cad.set(kitView(this.camera.aspect, this.camera.fov));
+      this.cad.cur = structuredClone(this.cad.goal);
+    }
     this.raf = requestAnimationFrame(this.frame);
   }
 
@@ -249,12 +267,20 @@ export class Bench3D {
     const aspect = this.camera.aspect;
     const fitR = aspect < 1 ? 2.6 / Math.max(aspect, 0.45) : 2.35;
     switch (name) {
-      case 'fit': this.cad.set({ ...DEFAULT_CAM, r: aspect < 1 ? fitR * 0.7 : DEFAULT_CAM.r }); break;
+      case 'fit': this.cad.set(kitView(aspect, this.camera.fov)); break;
       case 'top': this.cad.set({ target: t, r: fitR * 0.95, theta: 0, phi: Math.PI / 2 - 0.001 }); break;
       case 'front': this.cad.set({ target: [0, this.bench.topY + 0.06, 0], r: fitR, theta: 0, phi: 0.06 }); break;
       case 'side': this.cad.set({ target: [0, this.bench.topY + 0.06, 0], r: fitR * 0.85, theta: Math.PI / 2, phi: 0.12 }); break;
       case 'iso': this.cad.set({ target: t, r: fitR, theta: Math.PI / 4, phi: 0.62 }); break;
     }
+  }
+
+  /** Close in on the engine stand. */
+  lookAtEngine() {
+    const c = this.engineInfo?.center;
+    if (!c) return;
+    const narrow = this.camera.aspect < 1;
+    this.cad.set({ target: [c[0] - 0.01, c[1] + 0.04, c[2]], r: narrow ? 1.0 : 0.7, theta: 0.42, phi: 0.32 });
   }
 
   focus(uid: number | null, size: number) {
@@ -265,10 +291,27 @@ export class Bench3D {
   }
 
   /** Bench point under the centre of the view, kept on the work surface. */
+  /** Where a new part drops: on the bench where you are looking, at the nearest spot clear of
+   *  the other parts and the engine stand. */
   dropPoint(): THREE.Vector3 {
     const t = this.cad.goal.target;
     const hx = this.bench.length / 2 - 0.12, hz = this.bench.depth / 2 - 0.1;
-    return new THREE.Vector3(THREE.MathUtils.clamp(t[0], -hx, hx), this.bench.topY, THREE.MathUtils.clamp(t[2], -hz, hz));
+    const inside = (x: number, z: number) => Math.abs(x) <= hx && Math.abs(z) <= hz;
+    const taken: [number, number, number][] = [];
+    for (const s of this.kernel.snap.bodies.values()) if (s.p[1] < this.bench.topY + 0.4) taken.push([s.p[0], s.p[2], 0.11]);
+    if (this.engineInfo) taken.push([this.engineInfo.center[0], this.engineInfo.center[2], 0.2]);
+    const clear = (x: number, z: number) => inside(x, z) && taken.every(([px, pz, r]) => Math.hypot(x - px, z - pz) > r);
+    const x0 = THREE.MathUtils.clamp(t[0], -hx, hx), z0 = THREE.MathUtils.clamp(t[2], -hz, hz);
+    for (let r = 0; r <= 0.9; r += 0.05) {
+      const n = r === 0 ? 1 : Math.ceil((2 * Math.PI * r) / 0.05);
+      for (let i = 0; i < n; i++) {
+        // Try toward the viewer first, so the part lands in sight.
+        const a = Math.PI / 2 + ((i % 2 ? 1 : -1) * Math.ceil(i / 2) * 2 * Math.PI) / n;
+        const x = x0 + r * Math.cos(a), z = z0 + r * Math.sin(a);
+        if (clear(x, z)) return new THREE.Vector3(x, this.bench.topY, z);
+      }
+    }
+    return new THREE.Vector3(x0, this.bench.topY, z0);
   }
 
   // ---------- frame ----------
@@ -450,7 +493,7 @@ export class Bench3D {
   private onWheel = (e: WheelEvent) => {
     e.preventDefault();
     const step = Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY) / 100, 3);
-    if (this.mode === 'grab' && this.grab) {
+    if (this.mode === 'grab' && this.grab && !this.grab.turn) {
       // While holding a part, the wheel raises or lowers your hand by 1 cm a notch.
       this.grab.height = THREE.MathUtils.clamp(this.grab.height - step * 0.01, this.bench.topY - 0.2, 1.9);
       this.grab.target.y = this.grab.height;
@@ -471,11 +514,26 @@ export class Bench3D {
     this.renderer.domElement.style.cursor = v ? 'grab' : 'default';
   }
 
+  /** The plane a fitted moving part is dragged in, or null for a loose part. Falls back to a
+   *  camera-facing plane when the crank axis points across the view (the plane would be edge-on). */
+  private turnPlane(v: PartView, hit: THREE.Vector3): THREE.Plane | null {
+    if (v.spec.kit == null || !this.engineInfo || !MOVING_SLOTS.includes(v.spec.kit)) return null;
+    if (decodeState(this.kernel.snap.asm)?.bodies[v.spec.kit] !== v.kid) return null;
+    const axis = new THREE.Vector3(0, 0, 1);
+    const look = new THREE.Vector3().subVectors(this.camera.position, hit).normalize();
+    if (Math.abs(look.dot(axis)) < 0.35) axis.copy(look);
+    return new THREE.Plane().setFromNormalAndCoplanarPoint(axis, hit);
+  }
+
   private beginGrab(p: Pending) {
     this.mode = 'grab';
-    const height = Math.max(p.hit.y, this.bench.topY) + 0.03;
+    // A part that turns or slides on the engine (crank, flywheel, rod, piston) is dragged in
+    // the plane it moves in, across the crank axis, so dragging round the flywheel turns it.
+    // Loose parts are lifted a little and carried across the bench.
+    const turn = this.turnPlane(p.view, p.hit);
+    const height = turn ? p.hit.y : Math.max(p.hit.y, this.bench.topY) + 0.03;
     const target = new THREE.Vector3(p.hit.x, height, p.hit.z);
-    this.grab = { view: p.view, local: p.local, height, vertical: false, target };
+    this.grab = { view: p.view, local: p.local, height, vertical: false, target, turn, aim: null };
     this.pending = null;
     this.kernel.grab(p.view.kid, [p.local.x, p.local.y, p.local.z], [target.x, target.y, target.z]);
     this.cb.select(p.view.uid);
@@ -486,12 +544,15 @@ export class Bench3D {
     const g = this.grab!;
     this.ray.setFromCamera(this.ndc(e), this.camera);
     let plane: THREE.Plane;
-    if (g.vertical) {
+    if (g.turn) {
+      plane = g.turn;
+    } else if (g.vertical) {
       const n = new THREE.Vector3().subVectors(this.camera.position, g.target).setY(0).normalize();
       plane = new THREE.Plane().setFromNormalAndCoplanarPoint(n, g.target);
     } else {
       plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -g.height);
     }
+    g.aim = this.ray.ray.clone();
     const p = this.ray.ray.intersectPlane(plane, new THREE.Vector3());
     if (!p) return;
     p.x = THREE.MathUtils.clamp(p.x, -2.9, 3.3);
@@ -526,7 +587,7 @@ export class Bench3D {
       if (this.ghost) this.clearGhost();
       return;
     }
-    const hint = this.cb.snap(g.view.uid, g.view.mesh.position);
+    const hint = this.cb.snap(g.view.uid, g.target, g.aim);
     if (!hint) {
       if (this.ghost) this.ghost.obj.visible = false;
       this.snapping = false;

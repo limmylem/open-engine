@@ -13,7 +13,8 @@
 //! - **Combustion:** a spark at a set crank angle lights the charge if it can burn.
 //!   Laminar flame speed follows Metghalchi & Keck (1982), with dilution by
 //!   residual gas; turbulence scales with piston speed; mass burns along a Wiebe curve.
-//! - **Heat loss:** Woschni's correlation (1967) to walls at a fixed temperature.
+//! - **Heat loss:** Woschni's correlation (1967) into a two-layer wall: a thin skin the
+//!   gas heats quickly, on a heavy casting that the fins cool.
 //! - **Energy:** the first law, dU = Σh·dm + dQ_comb − dQ_wall − p·dV, sub-stepped
 //!   finely within each mechanical substep.
 

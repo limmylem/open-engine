@@ -5,7 +5,8 @@
   "params": {
     "crank_s": 1.0,
     "load_nm": 14.0,
-    "t": 6.0
+    "t": 6.0,
+    "wall_k": 420.0
   },
   "tolerance": {
     "rpm": [

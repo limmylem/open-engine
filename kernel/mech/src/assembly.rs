@@ -596,10 +596,17 @@ mod tests {
         let mut a = build_all(&mut w);
         assert!(a.engine != 0);
         assert!(a.fuel_left(&w) > 1.9);
+        // Cold: choke it, crank it, let it run, then open up.
+        a.settings.choke = true;
+        a.settings.throttle = 0.15;
         a.starter = true;
         a.refresh(&mut w);
         w.step(2000);
         a.starter = false;
+        a.refresh(&mut w);
+        w.step(6000);
+        a.settings.choke = false;
+        a.settings.throttle = 1.0;
         a.refresh(&mut w);
         w.step(4000);
         let rpm = w.joint(a.main).unwrap().rate * 30.0 / PI;
@@ -613,10 +620,25 @@ mod tests {
     }
 
     #[test]
+    fn cold_without_choke_will_not_start() {
+        let mut w = World::empty(1.0 / 2000.0);
+        let mut a = build_all(&mut w);
+        a.starter = true;
+        a.refresh(&mut w);
+        w.step(3000);
+        a.starter = false;
+        a.refresh(&mut w);
+        w.step(4000);
+        let rpm = w.joint(a.main).unwrap().rate.abs() * 30.0 / PI;
+        assert!(rpm < 50.0, "started cold without the choke ({rpm:.0} rpm)");
+    }
+
+    #[test]
     fn no_plug_no_run() {
         let mut w = World::empty(1.0 / 2000.0);
         let mut a = build_all(&mut w);
         assert!(a.remove(&mut w, Slot::SparkPlug).is_ok());
+        a.settings.choke = true;
         a.starter = true;
         a.refresh(&mut w);
         w.step(2000);

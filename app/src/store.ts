@@ -50,6 +50,8 @@ export interface State {
   note: string | null;
   /** Tutorial step, or null when the tutorial is closed. */
   tutorial: number | null;
+  /** What the right-hand panel shows. */
+  panel: 'engine' | 'part';
 }
 
 export const useStore = create<State>(() => ({
@@ -71,6 +73,7 @@ export const useStore = create<State>(() => ({
   cutaway: true,
   note: null,
   tutorial: null,
+  panel: 'engine',
 }));
 
 const set = useStore.setState;
@@ -198,7 +201,7 @@ export async function redo() {
 }
 
 export function select(uid: number | null) {
-  set({ selected: uid });
+  set({ selected: uid, panel: uid == null ? 'engine' : 'part', note: null });
   view.setSelected(uid);
 }
 
@@ -308,13 +311,25 @@ export function socketPose(slot: number): Pose {
 }
 
 /** How close (m) a held part must come to its place on the engine to snap into it. */
-const SNAP_RANGE = 0.09;
+/** How close (across the bench) the hand must bring a part to its socket for it to snap. */
+const SNAP_RANGE = 0.1;
+/** ... and how far above or below it. */
+const SNAP_HEIGHT = 0.35;
 
-export function snapHint(uid: number, at: THREE.Vector3): SnapHint | null {
+/** ... or how close the pointer's line of sight must pass to it. */
+const SNAP_AIM = 0.06;
+
+/** The socket a held part would snap to. Parts often can't reach their socket bodily (a
+ *  crankshaft held over the crankcase rests on top of it), so this goes by the hand holding
+ *  the part, or by the pointer aiming at the socket on screen, not by the part itself. */
+export function snapHint(uid: number, hand: THREE.Vector3, aim: THREE.Ray | null): SnapHint | null {
   const rec = get().parts.find((p) => p.uid === uid);
   if (!rec || rec.fitted || rec.spec.kit == null || fitProblem(rec.spec.kit)) return null;
   const s = socketPose(rec.spec.kit);
-  return at.distanceTo(new THREE.Vector3(...s.p)) < SNAP_RANGE ? s : null;
+  const at = new THREE.Vector3(...s.p);
+  const across = Math.hypot(hand.x - at.x, hand.z - at.z);
+  if (across < SNAP_RANGE && Math.abs(hand.y - at.y) < SNAP_HEIGHT) return s;
+  return aim && aim.distanceToPoint(at) < SNAP_AIM ? s : null;
 }
 
 const uidOf = (slot: number) => get().parts.find((p) => p.spec.kit === slot)?.uid;
@@ -493,9 +508,6 @@ export async function restore(d: Saved) {
     setControl(CONTROL.advance, e.advance);
     setControl(CONTROL.choke, e.choke ? 1 : 0);
     setControl(CONTROL.brake, e.brake);
-    // The tank starts full; take out what was used.
-    const info = engineInfo();
-    if (info && e.fuel < info.tankKg) await kernel.call('fo_asm_set', CONTROL.refuel, -1);
   }
   setCutaway(d.cutaway !== false);
   set({ selected: null, past: [], future: [], booted: true, tutorial: d.tutorial === undefined ? 0 : d.tutorial });

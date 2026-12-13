@@ -298,7 +298,9 @@ pub fn otto_cycle(p: &Value, tol: &Value) -> Outcome {
 /// the brake, then average the fired cycles of the last second.
 pub fn fired_engine(p: &Value, tol: &Value) -> Outcome {
     let mut w = World::empty(1.0 / 2000.0);
-    let s = RigSpec::bench_single(Vector::ZERO);
+    let mut s = RigSpec::bench_single(Vector::ZERO);
+    // Dynamometers measure a warmed-up engine: walls at running temperature, so all the petrol evaporates.
+    s.settings.wall_t = num(p, "wall_k");
     let r = rig::build(&mut w, &s, true);
     rig::starter(&mut w, &r, true, 40.0, 400.0);
     w.step((num(p, "crank_s") * 2000.0) as u32);

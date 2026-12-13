@@ -1,25 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
-import * as THREE from 'three';
-import type { Pose } from '../kernel/protocol';
+import { KIT, loadEngineInfo } from '../engine/kit';
 import { KernelClient } from '../kernel/client';
 import { MATERIALS, PRESETS, SHAPES, describeSize, fmtLen, fmtMass, kernelParams, materialByKey, specProblem, type PartSpec, type ShapeKind, type Units } from '../parts/catalog';
 import { Bench3D } from '../scene/bench3d';
 import {
-  addPart, attach, clearBench, fallenParts, focusSelected, kernelRef, putBackFallen, redo, removeSelected, restore,
-  select, setGrid, setRun, setUnits, stepOnce, undo, useStore, viewRef, type Saved,
+  addPart, attach, clearBench, CONTROL, engineState, fallenParts, fitPart, fitProblem, focusSelected, kernelRef, layoutKit, putBackFallen, redo, removeSelected, restore,
+  select, setControl, setCutaway, setGrid, setRun, setUnits, snapHint, socketPose, stepOnce, undo, unfitPart, unfitProblem, useStore, viewRef, type Saved,
 } from '../store';
+import { EnginePanel, useTick } from './EnginePanel';
 import { PartIcon } from './PartIcon';
+import { Tutorial } from './Tutorial';
 
 const RATES: [number, string][] = [[1, '1×'], [0.5, '½×'], [0.1, '⅒×'], [0.01, '1⁄100×']];
-
-/** Re-render on a timer, for live readouts that come from the physics snapshot. */
-function useTick(ms: number) {
-  const [, setN] = useState(0);
-  useEffect(() => {
-    const t = setInterval(() => setN((n) => n + 1), ms);
-    return () => clearInterval(t);
-  }, [ms]);
-}
 
 export function App({ boot }: { boot: Saved | null }) {
   const host = useRef<HTMLDivElement>(null);
@@ -34,7 +26,7 @@ export function App({ boot }: { boot: Saved | null }) {
     k.ready().then(async (bench) => {
       if (!alive || !host.current) return;
       try {
-        v = new Bench3D(host.current, k, bench, { select }, boot?.cam);
+        v = new Bench3D(host.current, k, bench, { select, snap: snapHint, fit: (uid) => void fitPart(uid) }, boot?.cam);
       } catch (e) {
         // No WebGL (hardware acceleration off, a locked-down browser): say so plainly rather than stop.
         // The kernel is fine, so prove it with one real computation: the mass of the demo flywheel blank.
@@ -48,10 +40,17 @@ export function App({ boot }: { boot: Saved | null }) {
       }
       v.tagEl = tag.current;
       attach(k, v);
-      (window as unknown as { __oe: unknown }).__oe = { kernel: k, view: v, store: useStore };
+      // A handle for the end-to-end tests.
+      (window as unknown as { __oe: unknown }).__oe = { kernel: k, view: v, store: useStore, engine: { fitPart, engineState, setControl, socketPose, CONTROL } };
+      v.setEngine(await loadEngineInfo(k));
       useStore.setState({ ready: true, wasmKiB: Math.round(k.wasmBytes / 1024) });
       if (boot && boot.parts?.length) await restore(boot);
       else await restore(DEMO);
+      // Older benches and the demo get the engine kit laid out in front.
+      if (!useStore.getState().parts.some((p) => p.spec.kit != null)) {
+        await layoutKit();
+        useStore.setState({ past: [], future: [] });
+      }
     });
     return () => {
       alive = false;
@@ -61,9 +60,18 @@ export function App({ boot }: { boot: Saved | null }) {
   }, [boot]);
 
   useEffect(() => {
+    const onUp = (e: KeyboardEvent) => {
+      if (e.key === 's' || e.key === 'S') setControl(CONTROL.starter, 0);
+    };
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
       if (t.closest('input, select, textarea')) return;
+      if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) {
+        if (!e.repeat) setControl(CONTROL.starter, 1);
+        return;
+      }
+      if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey) return setCutaway(!useStore.getState().cutaway);
+      if ((e.key === 'e' || e.key === 'E') && !e.ctrlKey && !e.metaKey) return viewRef()?.lookAtEngine();
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -93,7 +101,12 @@ export function App({ boot }: { boot: Saved | null }) {
       else if (e.key === '.') stepOnce();
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keyup', onUp);
+    window.addEventListener('blur', () => setControl(CONTROL.starter, 0));
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keyup', onUp);
+    };
   }, []);
 
   const sel = s.parts.find((p) => p.uid === s.selected) ?? null;
@@ -134,13 +147,20 @@ export function App({ boot }: { boot: Saved | null }) {
           )}
           {s.ready && <Hud />}
           {s.ready && <ViewPad />}
+          {s.booted && <Tutorial />}
+          {s.note && <Note text={s.note} />}
           <div className="sheet-tabs">
             <button className={s.sheet === 'parts' ? 'on' : ''} onClick={() => useStore.setState({ sheet: s.sheet === 'parts' ? null : 'parts' })}>Parts</button>
-            <button className={s.sheet === 'inspect' ? 'on' : ''} disabled={!sel} onClick={() => useStore.setState({ sheet: s.sheet === 'inspect' ? null : 'inspect' })}>Inspector</button>
+            <button className={s.sheet === 'inspect' && s.panel === 'engine' ? 'on' : ''} onClick={() => useStore.setState({ sheet: s.sheet === 'inspect' && s.panel === 'engine' ? null : 'inspect', panel: 'engine' })}>Engine</button>
+            <button className={s.sheet === 'inspect' && s.panel === 'part' ? 'on' : ''} disabled={!sel} onClick={() => useStore.setState({ sheet: s.sheet === 'inspect' && s.panel === 'part' ? null : 'inspect', panel: 'part' })}>Part</button>
           </div>
         </div>
-        <aside className={'inspector' + (s.sheet === 'inspect' ? ' open' : '') + (sel ? '' : ' empty')} aria-label="Inspector">
-          {sel ? <Inspector uid={sel.uid} /> : <EmptyInspector />}
+        <aside className={'inspector' + (s.sheet === 'inspect' ? ' open' : '')} aria-label="Engine and part details">
+          <div className="tabs" role="tablist">
+            <button role="tab" aria-selected={s.panel === 'engine'} className={s.panel === 'engine' ? 'on' : ''} onClick={() => useStore.setState({ panel: 'engine' })}>Engine</button>
+            <button role="tab" aria-selected={s.panel === 'part'} className={s.panel === 'part' ? 'on' : ''} disabled={!sel} onClick={() => useStore.setState({ panel: 'part' })}>{sel ? sel.spec.name : 'Part'}</button>
+          </div>
+          {s.panel === 'part' && sel ? (sel.spec.kit != null ? <KitInspector uid={sel.uid} /> : <Inspector uid={sel.uid} />) : s.ready ? <EnginePanel /> : <EmptyInspector />}
         </aside>
       </main>
       {s.help && <Help />}
@@ -148,25 +168,8 @@ export function App({ boot }: { boot: Saved | null }) {
   );
 }
 
-/** A bench that opens mid-use: a few pieces of stock already lying on it. */
-function demoPose(x: number, h: number, z: number, yaw: number, lying: boolean): Pose {
-  const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, yaw, lying ? Math.PI / 2 : 0, 'YXZ'));
-  return { p: [x, 0.9 + h + 0.001, z], q: [q.x, q.y, q.z, q.w] };
-}
-
-const DEMO: Saved = {
-  v: 1,
-  units: 'mm',
-  grid: true,
-  parts: [
-    { spec: PRESETS[1], pose: demoPose(-0.3, 0.015, 0.04, 0, false) },
-    { spec: PRESETS[0], pose: demoPose(0.06, 0.01, 0.2, 0.5, true) },
-    { spec: PRESETS[4], pose: demoPose(0.3, 0.012, -0.04, -0.3, true) },
-    { spec: PRESETS[3], pose: demoPose(0.03, 0.015, -0.13, 0.7, false) },
-    { spec: PRESETS[5], pose: demoPose(0.42, 0.02, 0.22, 0, false) },
-    { spec: PRESETS[7], pose: demoPose(-0.1, 0.025, -0.32, 0.25, false) },
-  ],
-};
+/** A fresh bench: empty but for the engine kit, which is laid out after this. */
+const DEMO: Saved = { v: 2, units: 'mm', grid: true, parts: [] };
 
 function TopBar() {
   const s = useStore();
@@ -176,7 +179,7 @@ function TopBar() {
     <header className="top">
       <div className="brand">
         <h1>Open Engine</h1>
-        <span>Sprint 1 · the bench</span>
+        <span>Sprint 2 · build an engine</span>
       </div>
       <div className="transport" role="group" aria-label="Simulation">
         <button className="primary" onClick={() => setRun(!s.paused)} aria-label={s.paused ? 'Run simulation' : 'Pause simulation'} title="Space">
@@ -206,6 +209,7 @@ function TopBar() {
           ))}
         </div>
         <button className={s.grid ? 'on' : ''} onClick={() => setGrid(!s.grid)} aria-pressed={s.grid} title="Grid (G)">Grid</button>
+        <button onClick={() => useStore.setState({ tutorial: s.tutorial == null ? 0 : null })} className={s.tutorial != null ? 'on' : ''} aria-pressed={s.tutorial != null}>Tutorial</button>
         <button onClick={() => useStore.setState({ help: true })} aria-label="Controls and help" title="Help (?)">?</button>
       </div>
     </header>
@@ -259,6 +263,8 @@ function Cabinet() {
         <h2>Parts cabinet</h2>
         <button className="ghost" onClick={clearBench} disabled={!s.parts.length}>Clear bench</button>
       </div>
+      <EngineKit />
+      <h3>Stock</h3>
       <p className="muted small">Click a part to drop it on the bench where you are looking.</p>
       <ul className="drawer">
         {PRESETS.map((p, i) => {
@@ -410,7 +416,8 @@ function ViewPad() {
   const views: ['fit' | 'top' | 'front' | 'side' | 'iso', string][] = [['fit', 'Bench'], ['top', 'Top'], ['front', 'Front'], ['side', 'Side'], ['iso', 'Iso']];
   return (
     <div className="viewpad" role="group" aria-label="Camera views">
-      {views.map(([k, l]) => <button key={k} onClick={() => v?.view(k)}>{l}</button>)}
+      <button onClick={() => v?.lookAtEngine()} title="E">Engine</button>
+      {views.map(([k, l]) => <button key={k} className={k === 'side' || k === 'iso' ? 'hide-sm' : ''} onClick={() => v?.view(k)}>{l}</button>)}
     </div>
   );
 }
@@ -431,6 +438,9 @@ function Help() {
     ['Delete', 'Remove the selected part'],
     ['Ctrl+Z / Ctrl+Shift+Z', 'Undo / redo'],
     ['G / U', 'Grid on or off / switch mm and inches'],
+    ['Drag a kit part near its place on the engine', 'A green ghost shows where it goes; let go to fit it'],
+    ['Hold S', 'Crank the engine with the starter motor'],
+    ['C / E', 'Cutaway on or off / look at the engine'],
   ];
   return (
     <div className="modal" role="dialog" aria-modal="true" aria-labelledby="help-title" onClick={() => useStore.setState({ help: false })}>
@@ -443,10 +453,92 @@ function Help() {
           <tbody>{rows.map(([k, v]) => <tr key={k}><th>{k}</th><td>{v}</td></tr>)}</tbody>
         </table>
         <p className="muted small">
-          This is Sprint 1 of the roadmap: the workbench, the parts cabinet and the physics kernel (Rust, compiled to WebAssembly, {useStore.getState().wasmKiB} KiB).
-          Every part's mass and inertia come from its geometry and material; contact, friction, bouncing and rolling are simulated at 2,000 steps per second. Joints, gears and engines come next.
+          This is Sprint 2 of the roadmap: build a working engine. The physics kernel (Rust, compiled to WebAssembly, {useStore.getState().wasmKiB} KiB) simulates
+          every part's mass and inertia, contact and friction, the joints that hold the engine together, and the gas in the cylinder: valve flow, the carburettor,
+          the flame, heat loss to the walls and the exhaust, at up to 10,000 steps per second.
         </p>
       </div>
+    </div>
+  );
+}
+
+/** A short message from the engine stand, fading after a few seconds. */
+function Note({ text }: { text: string }) {
+  useEffect(() => {
+    const t = setTimeout(() => useStore.setState({ note: null }), 3500);
+    return () => clearTimeout(t);
+  }, [text]);
+  return <div className="note" role="status">{text}</div>;
+}
+
+/** The engine kit: every part, where it is, and a quick way to fit it. */
+function EngineKit() {
+  const s = useStore();
+  useTick(300);
+  const st = engineState();
+  const present = new Map(s.parts.filter((p) => p.spec.kit != null).map((p) => [p.spec.kit!, p]));
+  const missing = KIT.filter((k) => !present.has(k.slot)).length;
+  return (
+    <>
+      <div className="panel-head">
+        <h3>Engine kit</h3>
+        {missing > 0 && <button className="ghost" onClick={() => layoutKit()}>Lay out {missing === KIT.length ? 'the kit' : `${missing} missing`}</button>}
+      </div>
+      <p className="muted small">A 196 cc single-cylinder four-stroke. Fit the parts in order: drag each onto the engine, or press Fit.</p>
+      <ol className="kit">
+        {KIT.map((k) => {
+          const rec = present.get(k.slot);
+          const fitted = !!st?.fitted[k.slot];
+          const why = rec && !fitted ? fitProblem(k.slot) : null;
+          return (
+            <li key={k.slot} className={fitted ? 'fitted' : ''} data-slot={k.slot}>
+              <button className="kit-name" onClick={() => rec && select(rec.uid)} disabled={!rec}>
+                <b>{k.name}</b>
+                <span>{fitted ? 'Fitted' : rec ? (why ?? 'Ready to fit') : 'Not on the bench'}</span>
+              </button>
+              {rec && !fitted && (
+                <button className={why ? '' : 'primary'} disabled={!!why} onClick={() => fitPart(rec.uid)} aria-label={`Fit the ${k.name.toLowerCase()}`}>Fit</button>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </>
+  );
+}
+
+/** A kit part: what it does, and fitting it to or taking it off the engine. */
+function KitInspector({ uid }: { uid: number }) {
+  const s = useStore();
+  useTick(200);
+  const rec = s.parts.find((p) => p.uid === uid);
+  if (!rec || rec.spec.kit == null) return null;
+  const k = KIT[rec.spec.kit];
+  const fitted = !!rec.fitted;
+  const why = fitted ? unfitProblem(k.slot) : fitProblem(k.slot);
+  const u = s.units;
+  return (
+    <div className="panel">
+      <div className="panel-head">
+        <h2>{k.name}</h2>
+        <span className="chip">{fitted ? 'Fitted' : 'On the bench'}</span>
+      </div>
+      <p className="muted small">{k.blurb} · {materialByKey(k.material).name.split(' ')[0]}</p>
+      <p>{k.role}</p>
+      <dl className="facts">
+        <div className="big"><dt>Mass</dt><dd>{rec.mass ? fmtMass(rec.mass[1], u) : '…'}</dd></div>
+      </dl>
+      <div className="row">
+        {fitted ? (
+          <button disabled={!!why} onClick={() => unfitPart(uid)}>Take off</button>
+        ) : (
+          <button className="primary" disabled={!!why} onClick={() => fitPart(uid)}>Fit to the engine</button>
+        )}
+        <button onClick={focusSelected} title="F">Focus</button>
+      </div>
+      {why && <p className="warn">{why}</p>}
+      {!fitted && !why && <p className="muted small">Or drag it to the engine: a green ghost shows where it goes, and it fits when you let go.</p>}
+      {fitted && k.slot === 2 && <p className="muted small">Grab the flywheel rim and drag to turn the engine over by hand.</p>}
     </div>
   );
 }

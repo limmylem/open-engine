@@ -12,6 +12,11 @@ pub const CYCLE_DEG: f64 = 720.0;
 /// Cycle statistics run from one bottom dead centre after expansion to the next, so one
 /// cycle holds a charge's exhaust-free life: intake, compression, spark, burn, expansion.
 pub const CYCLE_START: f64 = 180.0;
+/// Conductance from the walls' gas-side skin into the castings, W/K, for 196 cc.
+const SKIN_CONDUCTANCE: f64 = 60.0;
+/// Share of the petrol that evaporates on stone-cold metal, and the port temperature (K) at which it all does.
+const COLD_VAPOUR: f64 = 0.45;
+const WARM_PORT: f64 = 340.0;
 /// The share of the fuel that can burn which does (Heywood §7.6: crevices and wall quench).
 const COMBUSTION_COMPLETENESS: f64 = 0.95;
 /// Discharge coefficients of a poppet valve's curtain and of a throttle body.
@@ -172,8 +177,11 @@ pub struct CylinderGas {
     pub xb: f64,
     /// Fuel drawn from the tank, kg/s (smoothed).
     pub fuel_rate: f64,
-    /// Cylinder and head wall temperature, K: heated by the gas, cooled by the fins.
+    /// Temperature of the walls' gas-side skin, K: heated by the gas, it warms within seconds.
     pub wall: f64,
+    /// Temperature of the cylinder and head castings, K: fed by the skin, cooled by the fins,
+    /// it takes minutes to warm up. This is what a cylinder-head temperature gauge reads.
+    pub wall_bulk: f64,
     pub cycle: CycleStats,
     pub last: CycleStats,
     pub cycles: u64,
@@ -211,6 +219,7 @@ impl CylinderGas {
             xb: 0.0,
             fuel_rate: 0.0,
             wall: s.wall_t,
+            wall_bulk: s.wall_t,
             cycle: CycleStats::default(),
             last: CycleStats::default(),
             cycles: 0,
@@ -418,7 +427,7 @@ impl CylinderGas {
         let q = q.clamp(-cap, cap);
         self.u -= q;
         self.cycle.heat_loss += q;
-        self.wall += q / self.wall_capacity();
+        self.wall += q / self.skin_capacity();
     }
 
     /// Heat capacity of the cylinder, head and fins (aluminium, scaled with displacement), J/K.
@@ -426,12 +435,31 @@ impl CylinderGas {
         1.4e7 * self.geo.displacement
     }
 
-    /// Finned air cooling, with the flywheel fan blowing harder as the engine speeds up.
+    /// Heat capacity of the walls' gas-side skin (the chamber, crown side and ports), J/K.
+    pub fn skin_capacity(&self) -> f64 {
+        0.15 * self.wall_capacity()
+    }
+
+    /// Conduction from the skin into the castings, and finned air cooling of the castings,
+    /// with the flywheel fan blowing harder as the engine speeds up.
     fn cool_walls(&mut self, ds: f64, omega: f64, amb_t: f64) {
         let scale = (self.geo.displacement / 1.96e-4).powf(2.0 / 3.0);
+        let q = SKIN_CONDUCTANCE * scale * (self.wall - self.wall_bulk) * ds;
+        self.wall -= q / self.skin_capacity();
+        self.wall_bulk += q / self.wall_capacity();
         let rpm = omega.abs() * 30.0 / PI;
         let k = (2.0 + 0.0056 * rpm) * scale;
-        self.wall -= k * (self.wall - amb_t) * ds / self.wall_capacity();
+        self.wall_bulk -= k * (self.wall_bulk - amb_t) * ds / self.wall_capacity();
+    }
+
+    /// The share of the carburettor's petrol that evaporates into the air. On cold metal much
+    /// of it stays liquid, wets the port walls and leaves unburned, so a cold engine runs lean
+    /// unless it is choked; once the walls are hot, all of it evaporates.
+    pub fn vaporised(&self) -> f64 {
+        if self.s.ideal {
+            return 1.0;
+        }
+        (COLD_VAPOUR + (1.0 - COLD_VAPOUR) * (self.wall - 293.0) / (WARM_PORT - 293.0)).clamp(COLD_VAPOUR, 1.0)
     }
 
     /// Throttle, intake valve and exhaust valve flows over one gas step.
@@ -456,9 +484,10 @@ impl CylinderGas {
                 mf = (m / afr).min(self.tank);
                 self.tank -= mf;
             }
+            let mv = mf * self.vaporised();
             self.man[AIR] += m;
-            self.man[FUEL] += mf;
-            self.man_u += g.enthalpy(&air, amb_t) * m + g.enthalpy(&[0.0, 1.0, 0.0], amb_t) * mf;
+            self.man[FUEL] += mv;
+            self.man_u += g.enthalpy(&air, amb_t) * m + g.enthalpy(&[0.0, 1.0, 0.0], amb_t) * mv;
             self.cycle.fuel_used += mf;
             let rate = mf / ds;
             self.fuel_rate += (rate - self.fuel_rate) * (ds / 0.5).min(1.0);

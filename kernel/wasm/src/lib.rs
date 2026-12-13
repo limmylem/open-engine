@@ -375,6 +375,8 @@ pub extern "C" fn fo_asm_state() -> *const f64 {
                 l.fuel_burned,
                 e.struck as u32 as f64,
                 w.ambient.pressure_pa,
+                g.wall_bulk,
+                g.vaporised(),
             ]);
         }
         None => v.push(0.0),
