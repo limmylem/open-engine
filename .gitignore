@@ -1,0 +1,20 @@
+# Rust
+/kernel/target/
+
+# Node
+node_modules/
+/app/dist/
+/app/src/kernel/wasm-bytes.ts
+
+# Validation output
+/validation/report.md
+
+# Editors / OS
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# Test output
+/app/tests/screenshots/
+/app/preview.log

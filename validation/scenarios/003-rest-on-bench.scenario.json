@@ -1,0 +1,7 @@
+{
+  "name": "Aluminium block dropped 50 mm comes to rest on the bench",
+  "kind": "rest_on_bench",
+  "reference": "Rest height = bench top + half block height; speed = 0",
+  "params": { "drop_m": 0.05, "t": 2.0, "h": 0.0005 },
+  "tolerance": { "height_m": 5e-4, "speed_m_s": 1e-3 }
+}

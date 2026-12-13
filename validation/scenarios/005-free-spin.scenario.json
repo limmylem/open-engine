@@ -1,0 +1,7 @@
+{
+  "name": "Free spin about the intermediate axis (tennis-racket flip)",
+  "kind": "free_spin",
+  "reference": "Angular momentum vector and kinetic energy are conserved; the body flips",
+  "params": { "t": 6.0, "h": 0.0005, "omega": 12.0 },
+  "tolerance": { "momentum_rel": 1e-3, "energy_rel": 0.02 }
+}

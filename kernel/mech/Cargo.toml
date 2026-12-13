@@ -1,0 +1,8 @@
+[package]
+name = "fo-mech"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+fo-core = { path = "../core" }
+parry3d-f64 = { version = "0.31.1", default-features = false, features = ["std", "alloc", "dim3", "f64"] }

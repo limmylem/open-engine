@@ -1,0 +1,124 @@
+// Main-thread handle on the simulation worker.
+
+import KernelWorker from './worker?worker&inline';
+import { SNAP_HEADER, SNAP_STRIDE, type Bench, type FromWorker, type Pose, type ToWorker } from './protocol';
+
+export interface BodyState {
+  id: number;
+  p: [number, number, number];
+  q: [number, number, number, number];
+  v: [number, number, number];
+  w: [number, number, number];
+  asleep: boolean;
+  touching: boolean;
+  mass: number;
+}
+
+export interface Snapshot {
+  time: number;
+  kinetic: number;
+  potential: number;
+  speed: number;
+  stepsPerSec: number;
+  bodies: Map<number, BodyState>;
+}
+
+/** [volume m³, mass kg, Ixx, Iyy, Izz kg·m²] */
+export type MassProps = number[];
+
+type Pending = (m: FromWorker) => void;
+
+export class KernelClient {
+  readonly worker: Worker;
+  bench: Bench | null = null;
+  wasmBytes = 0;
+  snap: Snapshot = { time: 0, kinetic: 0, potential: 0, speed: 1, stepsPerSec: 0, bodies: new Map() };
+  private req = 1;
+  private pending = new Map<number, Pending>();
+  private readyWaiters: ((b: Bench) => void)[] = [];
+  onError: (msg: string) => void = () => {};
+
+  constructor() {
+    this.worker = new KernelWorker();
+    this.worker.onmessage = (ev: MessageEvent<FromWorker>) => this.receive(ev.data);
+    this.worker.onerror = (e) => this.onError(e.message || 'The physics worker failed to start.');
+  }
+
+  ready(): Promise<Bench> {
+    if (this.bench) return Promise.resolve(this.bench);
+    return new Promise((res) => this.readyWaiters.push(res));
+  }
+
+  private send(m: ToWorker, transfer?: Transferable[]) {
+    this.worker.postMessage(m, transfer ?? []);
+  }
+
+  private receive(m: FromWorker) {
+    switch (m.t) {
+      case 'ready':
+        this.bench = m.bench;
+        this.wasmBytes = m.wasmBytes;
+        this.readyWaiters.splice(0).forEach((f) => f(m.bench));
+        break;
+      case 'snap': {
+        const d = new Float64Array(m.buf, 0, m.len);
+        const n = d[0];
+        const bodies = new Map<number, BodyState>();
+        for (let i = 0; i < n; i++) {
+          const o = SNAP_HEADER + i * SNAP_STRIDE;
+          const flags = d[o + 14];
+          bodies.set(d[o], {
+            id: d[o],
+            p: [d[o + 1], d[o + 2], d[o + 3]],
+            q: [d[o + 4], d[o + 5], d[o + 6], d[o + 7]],
+            v: [d[o + 8], d[o + 9], d[o + 10]],
+            w: [d[o + 11], d[o + 12], d[o + 13]],
+            asleep: (flags & 1) !== 0,
+            touching: (flags & 2) !== 0,
+            mass: d[o + 15],
+          });
+        }
+        this.snap = { time: d[1], kinetic: d[2], potential: d[3], speed: m.speed, stepsPerSec: m.stepsPerSec, bodies };
+        this.send({ t: 'recycle', buf: m.buf }, [m.buf]);
+        break;
+      }
+      case 'added':
+      case 'mass': {
+        const f = this.pending.get(m.req);
+        this.pending.delete(m.req);
+        f?.(m);
+        break;
+      }
+      case 'error':
+        this.onError(m.message);
+        break;
+    }
+  }
+
+  add(kind: number, params: [number, number, number], density: number, surface: [number, number, number, number], pose: Pose, vel?: [number, number, number, number, number, number]): Promise<{ id: number; mass: MassProps | null }> {
+    const req = this.req++;
+    return new Promise((res) => {
+      this.pending.set(req, (m) => m.t === 'added' && res({ id: m.id, mass: m.mass }));
+      this.send({ t: 'add', req, kind, params, density, surface, pose, vel });
+    });
+  }
+
+  mass(kind: number, params: [number, number, number], density: number): Promise<MassProps | null> {
+    const req = this.req++;
+    return new Promise((res) => {
+      this.pending.set(req, (m) => m.t === 'mass' && res(m.mass));
+      this.send({ t: 'mass', req, kind, params, density });
+    });
+  }
+
+  remove(ids: number[]) { this.send({ t: 'remove', ids }); }
+  clear() { this.send({ t: 'clear' }); }
+  setState(id: number, pose: Pose, vel: [number, number, number, number, number, number] = [0, 0, 0, 0, 0, 0]) {
+    this.send({ t: 'setState', id, pose, vel });
+  }
+  grab(id: number, local: [number, number, number], target: [number, number, number]) { this.send({ t: 'grab', id, local, target }); }
+  target(target: [number, number, number]) { this.send({ t: 'target', target }); }
+  release() { this.send({ t: 'release' }); }
+  run(paused: boolean, rate: number) { this.send({ t: 'run', paused, rate }); }
+  step(substeps: number) { this.send({ t: 'step', substeps }); }
+}

@@ -1,0 +1,6 @@
+[package]
+name = "fo-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

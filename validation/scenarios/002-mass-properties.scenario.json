@@ -1,0 +1,17 @@
+{
+  "name": "Mass properties: closed form vs polyhedral integration",
+  "kind": "mass_props",
+  "reference": "Closed-form solid formulas; Eberly polyhedral integration of a 720-segment mesh",
+  "params": {
+    "density": 7850.0,
+    "segments": 720,
+    "shapes": [
+      { "kind": 0, "a": 0.010, "b": 0.200, "c": 0 },
+      { "kind": 1, "a": 0.020, "b": 0.015, "c": 0.050 },
+      { "kind": 2, "a": 0.060, "b": 0.040, "c": 0.030 },
+      { "kind": 3, "a": 0.020, "b": 0, "c": 0 },
+      { "kind": 4, "a": 0.024, "b": 0.100, "c": 0 }
+    ]
+  },
+  "tolerance": { "rel": 5e-4 }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "Free fall for 1 s",
+  "kind": "free_fall",
+  "reference": "y(t) = y0 - g t^2 / 2",
+  "params": { "y0": 10.0, "t": 1.0, "h": 0.0005 },
+  "tolerance": { "abs_m": 1e-9 }
+}

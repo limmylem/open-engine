@@ -1,0 +1,7 @@
+{
+  "name": "Steel block sliding on wood stops at v0^2 / (2 mu g)",
+  "kind": "friction_slide",
+  "reference": "Coulomb friction: stopping distance d = v0^2 / (2 mu_d g)",
+  "params": { "v0": 1.0, "t": 2.0, "h": 0.0005 },
+  "tolerance": { "rel": 0.05 }
+}

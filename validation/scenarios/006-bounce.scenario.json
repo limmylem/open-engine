@@ -1,0 +1,7 @@
+{
+  "name": "Steel ball bounce height on wood",
+  "kind": "bounce",
+  "reference": "Rebound height = e^2 x drop height, e = 0.30 (steel on wood)",
+  "params": { "drop_m": 0.2, "t": 1.0, "h": 0.0005 },
+  "tolerance": { "rel": 0.2 }
+}
