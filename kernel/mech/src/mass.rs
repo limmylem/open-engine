@@ -4,12 +4,18 @@
 //! 1. exact closed-form formulas for primitive stock shapes, and
 //! 2. exact polyhedral integration of any closed triangle mesh
 //!    (D. Eberly, "Polyhedral Mass Properties (Revisited)", after Mirtich 1996).
+//!
 //! Custom CAD parts (Phase 13) will use route 2.
 
 use parry3d_f64::math::Vector;
 use parry3d_f64::shape::SharedShape;
 
-/// Stock shapes available in Sprint 1. Every round shape has its axis along local +Y.
+/// Part shapes. Every round stock shape has its axis along local +Y.
+///
+/// Engine parts (crankshaft, connecting rod, piston) are built from several
+/// primitives in a *design frame* described with each variant. Their centre of
+/// mass is generally not at the design origin: `mass_props().com` gives it, and a
+/// body's local frame is the design frame shifted to that centre of mass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PartShape {
     /// Solid round bar or disc: radius, length.
@@ -22,6 +28,115 @@ pub enum PartShape {
     Ball { r: f64 },
     /// Hexagonal bar: across-flats size, length.
     Hex { af: f64, h: f64 },
+    /// Single-throw crankshaft. Design frame: rotation axis along Z through the
+    /// origin, crank pin centred at (0, throw, 0). `rj` main-journal radius,
+    /// `lp` crank-pin length between the webs. Counterweights balance the throw,
+    /// so the centre of mass lies on the axis.
+    Crank { throw: f64, rj: f64, lp: f64 },
+    /// Connecting rod. Design frame: big-end centre at the origin, small-end
+    /// centre at (0, len, 0), both eyes with their bores along Z. `rp` is the
+    /// big-end bore radius (the crank-pin radius), `w` the rod's width along Z.
+    Rod { len: f64, rp: f64, w: f64 },
+    /// Piston with its wrist pin. Design frame: wrist-pin centre at the origin,
+    /// pin along Z, crown facing +Y at height `ch` (compression height).
+    /// `d` diameter, `rw` wrist-pin radius.
+    Piston { d: f64, ch: f64, rw: f64 },
+}
+
+/// Derived dimensions of a crankshaft (metres). The renderer mirrors these.
+#[derive(Clone, Copy, Debug)]
+pub struct CrankDims {
+    pub rp: f64,
+    pub web_t: f64,
+    pub web_w: f64,
+    pub web_top: f64,
+    pub cw_w: f64,
+    pub cw_r: f64,
+    pub jl: f64,
+    /// Distance from the centre plane to each outer end of the shaft.
+    pub half_len: f64,
+}
+
+pub fn crank_dims(throw: f64, rj: f64, lp: f64) -> CrankDims {
+    let rp = 0.9 * rj;
+    let web_t = 0.9 * rj;
+    let web_w = 2.6 * rp;
+    let web_top = throw + 1.25 * rp;
+    let cw_w = 2.5 * web_w;
+    // Moment balance about the axis: two webs (pin-side strip and counterweight) plus the pin.
+    let cw_r = ((web_w * web_top * web_top + std::f64::consts::PI * rp * rp * lp * throw / web_t) / cw_w).sqrt();
+    let jl = 2.0 * rj;
+    CrankDims { rp, web_t, web_w, web_top, cw_w, cw_r, jl, half_len: 0.5 * lp + web_t + jl }
+}
+
+/// Derived dimensions of a connecting rod (metres).
+#[derive(Clone, Copy, Debug)]
+pub struct RodDims {
+    pub rs: f64,
+    pub big_ro: f64,
+    pub small_ro: f64,
+    pub beam_w: f64,
+    pub beam_t: f64,
+}
+
+pub fn rod_dims(rp: f64, w: f64) -> RodDims {
+    let rs = 0.75 * rp;
+    RodDims {
+        rs,
+        big_ro: rp + (0.45 * rp).max(0.004),
+        small_ro: rs + (0.5 * rs).max(0.003),
+        beam_w: 1.1 * rs,
+        beam_t: 0.7 * w,
+    }
+}
+
+/// Derived dimensions of a piston (metres).
+#[derive(Clone, Copy, Debug)]
+pub struct PistonDims {
+    pub crown_t: f64,
+    pub wall: f64,
+    /// Skirt bottom below the wrist-pin centre.
+    pub skirt_below: f64,
+    pub pin_len: f64,
+}
+
+pub fn piston_dims(d: f64) -> PistonDims {
+    let wall = (0.04 * d).max(0.0025);
+    PistonDims { crown_t: 0.09 * d, wall, skirt_below: 0.25 * d, pin_len: d - 2.0 * wall }
+}
+
+#[derive(Clone, Copy)]
+enum Axis {
+    Y,
+    Z,
+}
+
+/// A primitive placed in a design frame: its own axis (local Y) mapped onto `axis`, centred at `at`.
+#[derive(Clone, Copy)]
+struct Piece {
+    shape: PartShape,
+    axis: Axis,
+    at: [f64; 3],
+}
+
+impl Piece {
+    fn map(&self, p: [f64; 3]) -> [f64; 3] {
+        let q = match self.axis {
+            Axis::Y => p,
+            // Local y → +z, local z → −y.
+            Axis::Z => [p[0], -p[2], p[1]],
+        };
+        [q[0] + self.at[0], q[1] + self.at[1], q[2] + self.at[2]]
+    }
+
+    /// Principal moments about the piece's own centre, in design-frame axes.
+    fn moments(&self, m: &MassProps) -> [f64; 3] {
+        let [ix, iy, iz] = [m.inertia[0], m.inertia[1], m.inertia[2]];
+        match self.axis {
+            Axis::Y => [ix, iy, iz],
+            Axis::Z => [ix, iz, iy],
+        }
+    }
 }
 
 /// Mass properties about the centre of mass, expressed in the part's local frame.
@@ -43,6 +158,9 @@ impl PartShape {
             2 => PartShape::Block { x: a, y: b, z: c },
             3 => PartShape::Ball { r: a },
             4 => PartShape::Hex { af: a, h: b },
+            5 => PartShape::Crank { throw: a, rj: b, lp: c },
+            6 => PartShape::Rod { len: a, rp: b, w: c },
+            7 => PartShape::Piston { d: a, ch: b, rw: c },
             _ => return None,
         };
         if s.is_valid() { Some(s) } else { None }
@@ -57,12 +175,97 @@ impl PartShape {
             PartShape::Block { x, y, z } => ok(x) && ok(y) && ok(z),
             PartShape::Ball { r } => ok(r),
             PartShape::Hex { af, h } => ok(af) && ok(h),
+            PartShape::Crank { throw, rj, lp } => ok(throw) && ok(rj) && ok(lp) && throw > 1.2 * rj && throw < 0.5,
+            PartShape::Rod { len, rp, w } => {
+                let d = rod_dims(rp, w);
+                ok(len) && ok(rp) && ok(w) && len > d.big_ro + d.small_ro + 0.002
+            }
+            PartShape::Piston { d, ch, rw } => {
+                let p = piston_dims(d);
+                ok(d) && ok(ch) && ok(rw) && ch - p.crown_t > rw + 0.0015 && rw < 0.3 * d
+            }
         }
+    }
+
+    /// The primitives an engine part is built from, in its design frame. Empty for stock shapes.
+    fn pieces(&self) -> Vec<Piece> {
+        match *self {
+            PartShape::Crank { throw, rj, lp } => {
+                let d = crank_dims(throw, rj, lp);
+                let mut v = vec![Piece { shape: PartShape::Cylinder { r: d.rp, h: lp }, axis: Axis::Z, at: [0.0, throw, 0.0] }];
+                for s in [-1.0, 1.0] {
+                    let zw = s * (0.5 * lp + 0.5 * d.web_t);
+                    v.push(Piece { shape: PartShape::Block { x: d.web_w, y: d.web_top, z: d.web_t }, axis: Axis::Y, at: [0.0, 0.5 * d.web_top, zw] });
+                    v.push(Piece { shape: PartShape::Block { x: d.cw_w, y: d.cw_r, z: d.web_t }, axis: Axis::Y, at: [0.0, -0.5 * d.cw_r, zw] });
+                    let zj = s * (0.5 * lp + d.web_t + 0.5 * d.jl);
+                    v.push(Piece { shape: PartShape::Cylinder { r: rj, h: d.jl }, axis: Axis::Z, at: [0.0, 0.0, zj] });
+                }
+                v
+            }
+            PartShape::Rod { len, rp, w } => {
+                let d = rod_dims(rp, w);
+                let beam = len - d.big_ro - d.small_ro;
+                vec![
+                    Piece { shape: PartShape::Tube { ro: d.big_ro, ri: rp, h: w }, axis: Axis::Z, at: [0.0, 0.0, 0.0] },
+                    Piece { shape: PartShape::Tube { ro: d.small_ro, ri: d.rs, h: w }, axis: Axis::Z, at: [0.0, len, 0.0] },
+                    Piece { shape: PartShape::Block { x: d.beam_w, y: beam, z: d.beam_t }, axis: Axis::Y, at: [0.0, d.big_ro + 0.5 * beam, 0.0] },
+                ]
+            }
+            PartShape::Piston { d, ch, rw } => {
+                let p = piston_dims(d);
+                let top = ch - p.crown_t;
+                let skirt = top + p.skirt_below;
+                vec![
+                    Piece { shape: PartShape::Cylinder { r: 0.5 * d, h: p.crown_t }, axis: Axis::Y, at: [0.0, ch - 0.5 * p.crown_t, 0.0] },
+                    Piece { shape: PartShape::Tube { ro: 0.5 * d, ri: 0.5 * d - p.wall, h: skirt }, axis: Axis::Y, at: [0.0, top - 0.5 * skirt, 0.0] },
+                    Piece { shape: PartShape::Cylinder { r: rw, h: p.pin_len }, axis: Axis::Z, at: [0.0, 0.0, 0.0] },
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The code and parameters `from_code` takes, so a shape can cross the WASM boundary.
+    pub fn code_params(&self) -> (u32, f64, f64, f64) {
+        match *self {
+            PartShape::Cylinder { r, h } => (0, r, h, 0.0),
+            PartShape::Tube { ro, ri, h } => (1, ro, ri, h),
+            PartShape::Block { x, y, z } => (2, x, y, z),
+            PartShape::Ball { r } => (3, r, 0.0, 0.0),
+            PartShape::Hex { af, h } => (4, af, h, 0.0),
+            PartShape::Crank { throw, rj, lp } => (5, throw, rj, lp),
+            PartShape::Rod { len, rp, w } => (6, len, rp, w),
+            PartShape::Piston { d, ch, rw } => (7, d, ch, rw),
+        }
+    }
+
+    /// The primitives of an engine part for drawing it: per piece the shape code and
+    /// parameters, its axis (0 = design Y, 1 = design Z) and its centre in the design frame.
+    pub fn pieces_flat(&self) -> Vec<[f64; 8]> {
+        self.pieces()
+            .iter()
+            .map(|p| {
+                let (k, a, b, c) = p.shape.code_params();
+                let ax = match p.axis {
+                    Axis::Y => 0.0,
+                    Axis::Z => 1.0,
+                };
+                [k as f64, a, b, c, ax, p.at[0], p.at[1], p.at[2]]
+            })
+            .collect()
+    }
+
+    /// True for multi-piece engine parts.
+    pub fn is_composite(&self) -> bool {
+        matches!(self, PartShape::Crank { .. } | PartShape::Rod { .. } | PartShape::Piston { .. })
     }
 
     /// Exact closed-form mass properties for a uniform density (kg/m³).
     pub fn mass_props(&self, density: f64) -> MassProps {
         use std::f64::consts::PI;
+        if self.is_composite() {
+            return composite_props(&self.pieces(), density);
+        }
         let (volume, ixx, iyy, izz) = match *self {
             PartShape::Cylinder { r, h } => {
                 let v = PI * r * r * h;
@@ -96,6 +299,7 @@ impl PartShape {
                 let t = m * (5.0 * a * a / 24.0 + h * h / 12.0);
                 (v, t, m * 5.0 * a * a / 12.0, t)
             }
+            PartShape::Crank { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => unreachable!(),
         };
         MassProps { volume, mass: density * volume, com: [0.0; 3], inertia: [ixx, iyy, izz, 0.0, 0.0, 0.0] }
     }
@@ -114,6 +318,13 @@ impl PartShape {
                     .flat_map(|&(x, z)| [Vector::new(x, -0.5 * h, z), Vector::new(x, 0.5 * h, z)])
                     .collect();
                 SharedShape::convex_hull(&pts).expect("hex hull")
+            }
+            PartShape::Crank { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => {
+                // A loose engine part collides as its convex hull, centred on its centre of mass.
+                let c = self.mass_props(1000.0).com;
+                let (v, _) = self.mesh(24);
+                let pts: Vec<Vector> = v.iter().map(|p| Vector::new(p[0] - c[0], p[1] - c[1], p[2] - c[2])).collect();
+                SharedShape::convex_hull(&pts).expect("engine part hull")
             }
         }
     }
@@ -137,8 +348,47 @@ impl PartShape {
             }
             PartShape::Tube { ro, ri, h } => tube_mesh(ro, ri, h, segments),
             PartShape::Ball { r } => sphere_mesh(r, segments),
+            PartShape::Crank { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => {
+                // The pieces do not overlap, so their meshes together enclose the part exactly.
+                let mut v = Vec::new();
+                let mut t = Vec::new();
+                for p in self.pieces() {
+                    let (pv, pt) = p.shape.mesh(segments);
+                    let base = v.len() as u32;
+                    v.extend(pv.into_iter().map(|q| p.map(q)));
+                    t.extend(pt.into_iter().map(|tri| [tri[0] + base, tri[1] + base, tri[2] + base]));
+                }
+                (v, t)
+            }
         }
     }
+}
+
+/// Mass properties of non-overlapping pieces: masses add, and each piece's
+/// inertia moves to the common centre of mass by the parallel-axis theorem.
+fn composite_props(pieces: &[Piece], density: f64) -> MassProps {
+    let props: Vec<MassProps> = pieces.iter().map(|p| p.shape.mass_props(density)).collect();
+    let volume: f64 = props.iter().map(|m| m.volume).sum();
+    let mass: f64 = props.iter().map(|m| m.mass).sum();
+    let mut c = [0.0; 3];
+    for (p, m) in pieces.iter().zip(&props) {
+        for (ck, at) in c.iter_mut().zip(p.at) {
+            *ck += m.mass * at / mass;
+        }
+    }
+    // Tensor entries [Ixx, Iyy, Izz, Ixy, Iyz, Ixz] about c.
+    let mut i = [0.0; 6];
+    for (p, m) in pieces.iter().zip(&props) {
+        let own = p.moments(m);
+        let d = [p.at[0] - c[0], p.at[1] - c[1], p.at[2] - c[2]];
+        i[0] += own[0] + m.mass * (d[1] * d[1] + d[2] * d[2]);
+        i[1] += own[1] + m.mass * (d[0] * d[0] + d[2] * d[2]);
+        i[2] += own[2] + m.mass * (d[0] * d[0] + d[1] * d[1]);
+        i[3] -= m.mass * d[0] * d[1];
+        i[4] -= m.mass * d[1] * d[2];
+        i[5] -= m.mass * d[0] * d[2];
+    }
+    MassProps { volume, mass, com: c, inertia: i }
 }
 
 fn circle(r: f64, n: usize) -> Vec<(f64, f64)> {
@@ -335,6 +585,32 @@ mod tests {
         for k in 0..3 {
             assert!(close(a.inertia[k], b.inertia[k], 1e-9), "{k}: {} vs {}", a.inertia[k], b.inertia[k]);
         }
+    }
+
+    #[test]
+    fn engine_parts_match_their_meshes() {
+        for s in [
+            PartShape::Crank { throw: 0.027, rj: 0.0125, lp: 0.022 },
+            PartShape::Rod { len: 0.084, rp: 0.01125, w: 0.02 },
+            PartShape::Piston { d: 0.0679, ch: 0.028, rw: 0.0084 },
+        ] {
+            assert!(s.is_valid(), "{s:?}");
+            let a = s.mass_props(7850.0);
+            let (v, t) = s.mesh(720);
+            let b = mesh_mass_props(&v, &t, 7850.0);
+            assert!(close(a.volume, b.volume, 2e-4), "{s:?} vol {} vs {}", a.volume, b.volume);
+            for k in 0..3 {
+                assert!(close(a.inertia[k], b.inertia[k], 5e-4), "{s:?} I{k} {} vs {}", a.inertia[k], b.inertia[k]);
+                assert!((a.com[k] - b.com[k]).abs() < 1e-6, "{s:?} com{k}");
+            }
+            // Principal axes stay along the design axes (no products of inertia).
+            for k in 3..6 {
+                assert!(a.inertia[k].abs() < 1e-12 * a.mass, "{s:?} product {k}");
+            }
+        }
+        // The counterweights balance the crank: centre of mass on the axis.
+        let c = PartShape::Crank { throw: 0.027, rj: 0.0125, lp: 0.022 }.mass_props(7850.0).com;
+        assert!(c[0].abs() < 1e-12 && c[1].abs() < 1e-12 && c[2].abs() < 1e-12, "{c:?}");
     }
 
     #[test]

@@ -1,0 +1,14 @@
+{
+  "name": "Bar pendulum on a hinge, 5° swing",
+  "kind": "pendulum",
+  "reference": "Physical pendulum: T = 4·√(I/(m·g·d))·K(sin(θ0/2))",
+  "params": {
+    "h": 0.0005,
+    "amplitude_deg": 5,
+    "periods": 10
+  },
+  "tolerance": {
+    "period_rel": 0.002,
+    "energy_rel": 0.02
+  }
+}

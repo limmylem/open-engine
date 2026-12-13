@@ -20,7 +20,13 @@ export type ToWorker =
   | { t: 'release' }
   | { t: 'run'; paused: boolean; rate: number }
   | { t: 'step'; substeps: number }
+  | { t: 'call'; req: number; name: KernelCall; args: number[] }
   | { t: 'recycle'; buf: ArrayBuffer };
+
+/** Kernel functions the main thread may call directly. Those in OUT_CALLS return a list of numbers. */
+export type KernelCall =
+  | 'fo_pieces' | 'fo_asm_info' | 'fo_asm_install' | 'fo_asm_remove' | 'fo_asm_socket' | 'fo_asm_set' | 'fo_asm_trace' | 'fo_asm_new';
+export const OUT_CALLS: KernelCall[] = ['fo_pieces', 'fo_asm_info', 'fo_asm_remove', 'fo_asm_socket', 'fo_asm_trace'];
 
 export interface Bench {
   topY: number;
@@ -38,5 +44,6 @@ export type FromWorker =
   | { t: 'ready'; bench: Bench; wasmBytes: number }
   | { t: 'added'; req: number; id: number; mass: number[] | null }
   | { t: 'mass'; req: number; mass: number[] | null }
-  | { t: 'snap'; buf: ArrayBuffer; len: number; speed: number; stepsPerSec: number }
+  | { t: 'snap'; buf: ArrayBuffer; len: number; speed: number; stepsPerSec: number; asm: number[]; trace?: number[] }
+  | { t: 'ret'; req: number; value: number | number[] }
   | { t: 'error'; message: string };

@@ -83,8 +83,13 @@ name = "fo-mech"
 version = "0.1.0"
 dependencies = [
  "fo-core",
+ "fo-thermo",
  "parry3d-f64",
 ]
+
+[[package]]
+name = "fo-thermo"
+version = "0.1.0"
 
 [[package]]
 name = "fo-validate"

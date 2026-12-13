@@ -1,0 +1,28 @@
+{
+  "name": "Bench single: start, full throttle, 14 N·m on the brake",
+  "kind": "fired_engine",
+  "reference": "Small air-cooled single, 196 cc at wide-open throttle: IMEP 8–12 bar, indicated fuel conversion efficiency 0.28–0.38, volumetric efficiency 0.75–0.95 (Heywood, Internal Combustion Engine Fundamentals, ch. 2, 6, 13)",
+  "params": {
+    "crank_s": 1.0,
+    "load_nm": 14.0,
+    "t": 6.0
+  },
+  "tolerance": {
+    "rpm": [
+      2500,
+      4300
+    ],
+    "imep_bar": [
+      8.0,
+      12.0
+    ],
+    "indicated_eff": [
+      0.28,
+      0.38
+    ],
+    "vol_eff": [
+      0.75,
+      0.95
+    ]
+  }
+}

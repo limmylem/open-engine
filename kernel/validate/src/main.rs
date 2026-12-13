@@ -6,6 +6,8 @@
 //!
 //!     cargo run --release -p fo-validate
 
+mod mechanisms;
+
 use fo_mech::{bench, mesh_mass_props, PartShape, Rotation, Surface, Vector, World};
 use serde::Deserialize;
 use serde_json::Value;
@@ -206,13 +208,20 @@ fn main() {
             "friction_slide" => friction_slide(&s.params, &s.tolerance),
             "free_spin" => free_spin(&s.params, &s.tolerance),
             "bounce" => bounce(&s.params, &s.tolerance),
+            "pendulum" => mechanisms::pendulum(&s.params, &s.tolerance),
+            "slider_incline" => mechanisms::slider_incline(&s.params, &s.tolerance),
+            "slider_crank" => mechanisms::slider_crank(&s.params, &s.tolerance),
+            "motor_and_coast" => mechanisms::motor_and_coast(&s.params, &s.tolerance),
+            "motored_adiabatic" => mechanisms::motored_adiabatic(&s.params, &s.tolerance),
+            "otto_cycle" => mechanisms::otto_cycle(&s.params, &s.tolerance),
+            "fired_engine" => mechanisms::fired_engine(&s.params, &s.tolerance),
             k => Outcome { pass: false, detail: format!("unknown kind `{k}`") },
         };
         if !o.pass {
             failed += 1;
         }
         let mark = if o.pass { "PASS" } else { "FAIL" };
-        println!("{mark}  {:<62} {}  [{:.0} ms]", s.name, o.detail, t.elapsed().as_secs_f64() * 1e3);
+        println!("{mark}  {:<66} {}  [{:.0} ms]", s.name, o.detail, t.elapsed().as_secs_f64() * 1e3);
         rows.push(format!("| {mark} | {} | {} | {} |", s.name, s.reference, o.detail));
     }
     let perf = canary();

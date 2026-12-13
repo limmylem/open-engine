@@ -1,7 +1,9 @@
 // Meshes for stock parts. Each mesh's origin is the part's centre of mass,
 // matching the kernel body, so poses copy straight across.
 import * as THREE from 'three';
-import { materialByKey, type PartSpec } from '../parts/catalog';
+import { engineInfo } from '../engine/kit';
+import { kitExtent, materialByKey, type PartSpec } from '../parts/catalog';
+import { enginePartMesh } from './engine';
 import { plainWood } from './textures';
 
 let oakTex: THREE.Texture | null = null;
@@ -43,9 +45,33 @@ export function partMaterial(s: PartSpec): THREE.MeshStandardMaterial {
   return new THREE.MeshStandardMaterial({ color: m.color, roughness: m.roughness, metalness: m.metalness });
 }
 
-export function partMesh(s: PartSpec): THREE.Mesh {
+export function partMesh(s: PartSpec): THREE.Object3D {
+  if (s.kit != null) {
+    const g = enginePartMesh(s.kit, engineInfo()!);
+    if (kitExtent[s.kit] == null) {
+      const size = new THREE.Box3().setFromObject(g).getSize(new THREE.Vector3());
+      kitExtent[s.kit] = Math.max(size.x, size.y, size.z);
+    }
+    return g;
+  }
   const mesh = new THREE.Mesh(partGeometry(s), partMaterial(s));
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
+}
+
+/** Every mesh's materials in a part's object. */
+export function materialsOf(o: THREE.Object3D): THREE.MeshStandardMaterial[] {
+  const out = new Set<THREE.MeshStandardMaterial>();
+  o.traverse((c) => {
+    const m = (c as THREE.Mesh).material;
+    if (!m) return;
+    for (const x of Array.isArray(m) ? m : [m]) out.add(x as THREE.MeshStandardMaterial);
+  });
+  return [...out];
+}
+
+export function disposeObject(o: THREE.Object3D) {
+  o.traverse((c) => (c as THREE.Mesh).geometry?.dispose());
+  materialsOf(o).forEach((m) => m.dispose());
 }

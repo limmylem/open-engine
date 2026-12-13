@@ -1,0 +1,14 @@
+{
+  "name": "Crank train at 3,000 rpm follows slider-crank kinematics",
+  "kind": "slider_crank",
+  "reference": "x(α) = r·cos α + √(l² − r²·sin² α); joints stay together",
+  "params": {
+    "h": 0.0005,
+    "micro": 5,
+    "rpm": 3000
+  },
+  "tolerance": {
+    "position_m": 5e-05,
+    "joint_gap_m": 5e-05
+  }
+}

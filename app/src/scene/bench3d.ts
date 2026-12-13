@@ -3,20 +3,34 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { KernelClient } from '../kernel/client';
 import type { Bench } from '../kernel/protocol';
+import { decodeState, SLOT, type EngineInfo } from '../engine/kit';
 import type { PartSpec, Units } from '../parts/catalog';
 import { CadCamera, type CamState } from './camera';
-import { partMesh } from './parts';
+import { CUTAWAY_SLOTS, standMark } from './engine';
+import { disposeObject, materialsOf, partMesh } from './parts';
 import { buildGrid, buildWorkshop } from './workshop';
+
+/** Where a held part would go if let go now. */
+export interface SnapHint {
+  p: [number, number, number];
+  q: [number, number, number, number];
+}
 
 export interface ViewCallbacks {
   select(uid: number | null): void;
+  /** While a part is held: its socket on the engine if it is close enough to fit there. */
+  snap?(uid: number, at: THREE.Vector3): SnapHint | null;
+  /** The part was let go over its socket. */
+  fit?(uid: number): void;
 }
 
 interface PartView {
   uid: number;
   kid: number;
   spec: PartSpec;
-  mesh: THREE.Mesh;
+  mesh: THREE.Object3D;
+  /** Bolted to the engine: it cannot be picked up. */
+  fixed: boolean;
 }
 
 interface Pending {
@@ -52,6 +66,7 @@ export class Bench3D {
   private grab: { view: PartView; local: THREE.Vector3; height: number; vertical: boolean; target: THREE.Vector3 } | null = null;
   private pinch = 0;
   private downAt = { x: 0, y: 0, moved: false };
+  private fixedDown: number | null = null;
   private grabLine: THREE.Line;
   private grabDot: THREE.Mesh;
   private grabMark: THREE.Mesh;
@@ -59,6 +74,12 @@ export class Bench3D {
   private raf = 0;
   tagEl: HTMLElement | null = null;
   private disposed = false;
+  private ghost: { uid: number; obj: THREE.Object3D } | null = null;
+  private snapping = false;
+  private ghostMat = new THREE.MeshBasicMaterial({ color: '#4fd18b', transparent: true, opacity: 0.35, depthWrite: false });
+  private cutPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
+  private cut = true;
+  private engineInfo: EngineInfo | null = null;
 
   constructor(host: HTMLElement, kernel: KernelClient, bench: Bench, cb: ViewCallbacks, cam?: CamState) {
     this.host = host;
@@ -72,6 +93,7 @@ export class Bench3D {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 0.92;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.localClippingEnabled = true;
     const el = this.renderer.domElement;
     el.style.touchAction = 'none';
     el.tabIndex = 0;
@@ -129,10 +151,40 @@ export class Bench3D {
       mesh.position.set(...s.p);
       mesh.quaternion.set(...s.q);
     }
-    const v: PartView = { uid, kid, spec, mesh };
+    const v: PartView = { uid, kid, spec, mesh, fixed: false };
     this.views.set(uid, v);
     this.byKid.set(kid, v);
     this.scene.add(mesh);
+  }
+
+  /** The part is now the kernel body `kid` (fitted to or taken off the engine). */
+  rebind(uid: number, kid: number, fixed: boolean, fitted: boolean) {
+    const v = this.views.get(uid);
+    if (!v) return;
+    this.byKid.delete(v.kid);
+    v.kid = kid;
+    v.fixed = fixed;
+    this.byKid.set(kid, v);
+    if (this.grab?.view === v) this.endGrab();
+    const cut = fitted && v.spec.kit != null && CUTAWAY_SLOTS.includes(v.spec.kit) && this.cut;
+    materialsOf(v.mesh).forEach((m) => (m.clippingPlanes = cut ? [this.cutPlane] : []));
+  }
+
+  /** Slice the engine's castings open down the middle, to see the crank train inside. */
+  setCutaway(on: boolean) {
+    this.cut = on;
+    for (const v of this.views.values()) {
+      if (v.spec.kit == null || !CUTAWAY_SLOTS.includes(v.spec.kit)) continue;
+      const fitted = !!this.engineInfo && decodeState(this.kernel.snap.asm)?.bodies[v.spec.kit] === v.kid;
+      materialsOf(v.mesh).forEach((m) => (m.clippingPlanes = on && fitted ? [this.cutPlane] : []));
+    }
+  }
+
+  /** Mark the engine stand on the bench. */
+  setEngine(info: EngineInfo) {
+    this.engineInfo = info;
+    this.cutPlane.constant = info.center[2];
+    this.scene.add(standMark(info, this.bench.topY));
   }
 
   setPose(uid: number, p: [number, number, number], q: [number, number, number, number]) {
@@ -150,10 +202,10 @@ export class Bench3D {
     if (this.selected === v) this.selected = null;
     if (this.hovered === v) this.hovered = null;
     this.scene.remove(v.mesh);
-    v.mesh.geometry.dispose();
-    (v.mesh.material as THREE.Material).dispose();
+    disposeObject(v.mesh);
     this.views.delete(uid);
     this.byKid.delete(v.kid);
+    if (this.ghost?.uid === uid) this.clearGhost();
   }
 
   setSelected(uid: number | null) {
@@ -163,11 +215,12 @@ export class Bench3D {
 
   private refreshHighlights() {
     for (const v of this.views.values()) {
-      const m = v.mesh.material as THREE.MeshStandardMaterial;
       const sel = v === this.selected;
       const hov = v === this.hovered;
-      m.emissive.set(sel ? '#c4361f' : hov ? '#6b5a48' : '#000000');
-      m.emissiveIntensity = sel ? 0.28 : hov ? 0.22 : 0;
+      for (const m of materialsOf(v.mesh)) {
+        m.emissive.set(sel ? '#c4361f' : hov ? '#6b5a48' : '#000000');
+        m.emissiveIntensity = sel ? 0.28 : hov ? 0.22 : 0;
+      }
     }
   }
 
@@ -242,7 +295,9 @@ export class Bench3D {
       v.mesh.quaternion.set(s.q[0], s.q[1], s.q[2], s.q[3]);
     }
     this.cad.update(dt);
+    this.animateEngine();
     this.updateGrabVisual();
+    this.updateSnap();
     this.renderer.render(this.scene, this.camera);
     this.updateTag();
   };
@@ -275,10 +330,19 @@ export class Bench3D {
 
   private pickPart(e: { clientX: number; clientY: number }) {
     this.ray.setFromCamera(this.ndc(e), this.camera);
-    const hits = this.ray.intersectObjects([...this.views.values()].map((v) => v.mesh), false);
-    if (!hits.length) return null;
-    const v = this.views.get(hits[0].object.userData.uid as number)!;
-    return { view: v, point: hits[0].point };
+    const hits = this.ray.intersectObjects([...this.views.values()].map((v) => v.mesh), true);
+    for (const h of hits) {
+      // A cutaway hides half of a casting: ignore hits on the part that is cut away.
+      if (h.object instanceof THREE.Mesh) {
+        const m = h.object.material as THREE.Material;
+        if (m.clippingPlanes?.length && m.clippingPlanes[0].distanceToPoint(h.point) < 0) continue;
+      }
+      let o: THREE.Object3D | null = h.object;
+      while (o && o.userData.uid == null) o = o.parent;
+      const v = o ? this.views.get(o.userData.uid as number) : undefined;
+      if (v) return { view: v, point: h.point };
+    }
+    return null;
   }
 
   private pickBenchOrPart(e: { clientX: number; clientY: number }): THREE.Vector3 | null {
@@ -309,6 +373,15 @@ export class Bench3D {
       return;
     }
     const hit = this.pickPart(e);
+    if (hit && hit.view.fixed) {
+      // A bolted part: clicking selects it, dragging turns the view.
+      this.pending = null;
+      this.mode = 'orbit';
+      this.downAt = { x: e.clientX, y: e.clientY, moved: false };
+      this.fixedDown = hit.view.uid;
+      return;
+    }
+    this.fixedDown = null;
     if (hit) {
       const local = hit.view.mesh.worldToLocal(hit.point.clone());
       this.pending = { view: hit.view, local, hit: hit.point.clone(), x: e.clientX, y: e.clientY };
@@ -366,8 +439,9 @@ export class Bench3D {
     } else if (this.mode === 'grab') {
       this.endGrab();
     } else if (this.mode === 'orbit' && !this.downAt.moved && e.button === 0) {
-      this.cb.select(null);
+      this.cb.select(this.fixedDown);
     }
+    this.fixedDown = null;
     this.pending = null;
     if (this.pointers.size === 0) this.mode = 'none';
     else if (this.pointers.size === 1) this.mode = 'orbit';
@@ -429,9 +503,83 @@ export class Bench3D {
   }
 
   private endGrab() {
+    const g = this.grab;
     this.grab = null;
     this.kernel.release();
     this.renderer.domElement.style.cursor = 'default';
+    if (g && this.snapping && this.ghost?.uid === g.view.uid) this.cb.fit?.(g.view.uid);
+    this.clearGhost();
+  }
+
+  private clearGhost() {
+    if (this.ghost) {
+      this.scene.remove(this.ghost.obj);
+      this.ghost = null;
+    }
+    this.snapping = false;
+  }
+
+  /** While a kit part is held near its socket, show where it will go. */
+  private updateSnap() {
+    const g = this.grab;
+    if (!g || g.view.spec.kit == null || !this.cb.snap) {
+      if (this.ghost) this.clearGhost();
+      return;
+    }
+    const hint = this.cb.snap(g.view.uid, g.view.mesh.position);
+    if (!hint) {
+      if (this.ghost) this.ghost.obj.visible = false;
+      this.snapping = false;
+      return;
+    }
+    if (!this.ghost || this.ghost.uid !== g.view.uid) {
+      this.clearGhost();
+      const obj = g.view.mesh.clone(true);
+      obj.traverse((c) => {
+        if ((c as THREE.Mesh).isMesh) {
+          (c as THREE.Mesh).material = this.ghostMat;
+          c.castShadow = false;
+        }
+      });
+      obj.renderOrder = 5;
+      this.scene.add(obj);
+      this.ghost = { uid: g.view.uid, obj };
+    }
+    this.ghost.obj.visible = true;
+    this.ghost.obj.position.set(...hint.p);
+    this.ghost.obj.quaternion.set(...hint.q);
+    this.snapping = true;
+  }
+
+  /** Valves on the cam, the throttle and choke levers, and the fuel gauge. */
+  private animateEngine() {
+    if (!this.engineInfo) return;
+    const st = decodeState(this.kernel.snap.asm);
+    if (!st) return;
+    const head = this.views.get(this.uidOfSlot(st, SLOT.head) ?? -1)?.mesh;
+    if (head) {
+      const h = this.engineInfo.head;
+      const vin = head.getObjectByName('valve-in'), vex = head.getObjectByName('valve-ex');
+      if (vin) vin.position.y = h - (st.gas?.liftIn ?? 0);
+      if (vex) vex.position.y = h - (st.gas?.liftEx ?? 0);
+    }
+    const carb = this.views.get(this.uidOfSlot(st, SLOT.carb) ?? -1)?.mesh;
+    if (carb) {
+      const t = carb.getObjectByName('throttle');
+      if (t) t.rotation.z = -st.throttle * 1.2;
+      const c = carb.getObjectByName('choke');
+      if (c) c.rotation.y = st.choke ? -1.2 : 0;
+    }
+    const tank = this.views.get(this.uidOfSlot(st, SLOT.tank) ?? -1)?.mesh;
+    if (tank) {
+      const l = tank.getObjectByName('fuel-level');
+      if (l) l.scale.y = Math.max(0.001, Math.min(1, st.fuel / this.engineInfo.tankKg));
+    }
+  }
+
+  private uidOfSlot(st: { bodies: number[] }, slot: number): number | undefined {
+    const kid = st.bodies[slot];
+    return kid ? this.byKid.get(kid)?.uid : undefined;
   }
 
   private updateGrabVisual() {

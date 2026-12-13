@@ -1,0 +1,371 @@
+//! Validation scenarios for joints, motors and engines.
+
+use crate::{num, Outcome};
+use fo_mech::fo_core::G0;
+use fo_mech::rig::{self, RigSpec};
+use fo_mech::{JointKind, Motor, PartShape, Rotation, Surface, Vector, World};
+use serde_json::Value;
+use std::f64::consts::PI;
+
+fn steel() -> Surface {
+    Surface::default()
+}
+
+/// Complete elliptic integral of the first kind, K(k), by the arithmetic–geometric mean.
+fn elliptic_k(k: f64) -> f64 {
+    let (mut a, mut b) = (1.0, (1.0 - k * k).sqrt());
+    for _ in 0..30 {
+        let (an, bn) = (0.5 * (a + b), (a * b).sqrt());
+        a = an;
+        b = bn;
+    }
+    PI / (2.0 * a)
+}
+
+/// A steel bar swinging on a hinge at its top end, released from rest at `amp` degrees.
+pub fn pendulum(p: &Value, tol: &Value) -> Outcome {
+    let h = num(p, "h");
+    let amp = num(p, "amplitude_deg").to_radians();
+    let len = 0.3;
+    let mut w = World::empty(h);
+    let d = 0.5 * len;
+    let q = Rotation::from_rotation_z(amp);
+    let com = q * Vector::new(0.0, -d, 0.0);
+    let shape = PartShape::Block { x: 0.02, y: len, z: 0.02 };
+    let (id, mp) = w.add_part(shape, 7850.0, steel(), com, q);
+    w.add_joint(JointKind::Hinge, 0, id, Vector::ZERO, Vector::Z);
+    let ip = mp.inertia[2] + mp.mass * d * d;
+    let k = (amp / 2.0).sin();
+    let exact = 4.0 * (ip / (mp.mass * G0 * d)).sqrt() * elliptic_k(k);
+
+    let angle = |w: &World| {
+        let b = w.body(id).unwrap();
+        b.x.x.atan2(-b.x.y)
+    };
+    let energy = |w: &World| {
+        let (k, p) = w.energy();
+        k + p
+    };
+    let e0 = energy(&w);
+    let periods = num(p, "periods") as usize;
+    let mut crossings = Vec::new();
+    let mut prev = angle(&w);
+    let mut t = 0.0;
+    let limit = ((periods as f64 + 1.5) * exact / h) as usize;
+    for _ in 0..limit {
+        w.step(1);
+        t += h;
+        let a = angle(&w);
+        if prev < 0.0 && a >= 0.0 {
+            crossings.push(t - h * a / (a - prev));
+            if crossings.len() > periods {
+                break;
+            }
+        }
+        prev = a;
+    }
+    if crossings.len() <= periods {
+        return Outcome { pass: false, detail: "pendulum did not swing".into() };
+    }
+    let measured = (crossings[periods] - crossings[0]) / periods as f64;
+    let rel = (measured - exact) / exact;
+    let de = (energy(&w) - e0).abs() / (mp.mass * G0 * d * (1.0 - amp.cos()));
+    Outcome {
+        pass: rel.abs() <= num(tol, "period_rel") && de <= num(tol, "energy_rel"),
+        detail: format!("period {:.5} s, theory {:.5} s ({:+.3} %), energy drift {:.2} % of swing", measured, exact, rel * 100.0, de * 100.0),
+    }
+}
+
+/// A block on a frictionless slider down a 30° incline: s = ½·g·sin θ·t².
+pub fn slider_incline(p: &Value, tol: &Value) -> Outcome {
+    let h = num(p, "h");
+    let t = num(p, "t");
+    let th = num(p, "angle_deg").to_radians();
+    let mut w = World::empty(h);
+    let dir = Vector::new(th.cos(), -th.sin(), 0.0);
+    let (id, _) = w.add_part(PartShape::Block { x: 0.05, y: 0.02, z: 0.03 }, 7850.0, steel(), Vector::ZERO, Rotation::from_rotation_z(-th));
+    w.add_joint(JointKind::Slider, 0, id, Vector::ZERO, dir);
+    w.step((t / h).round() as u32);
+    let s = w.body(id).unwrap().x.dot(dir);
+    let exact = 0.5 * G0 * th.sin() * t * t;
+    let off = w.body(id).unwrap().x - dir * s;
+    let rel = (s - exact) / exact;
+    Outcome {
+        pass: rel.abs() <= num(tol, "rel") && off.length() <= num(tol, "off_axis_m"),
+        detail: format!("travel {:.2} mm, theory {:.2} mm ({:+.4} %), off-axis {:.1e} m", s * 1e3, exact * 1e3, rel * 100.0, off.length()),
+    }
+}
+
+/// The crank train driven at constant speed: the piston must follow x(α) = r·cos α + √(l² − r²·sin² α).
+pub fn slider_crank(p: &Value, tol: &Value) -> Outcome {
+    let h = num(p, "h");
+    let rpm = num(p, "rpm");
+    let mut w = World::empty(h);
+    w.micro = num(p, "micro") as u32;
+    let mut s = RigSpec::bench_single(Vector::ZERO);
+    s.friction = false;
+    s.phase = 0.0;
+    let r = rig::build(&mut w, &s, false);
+    let omega = rpm * PI / 30.0;
+    w.joint_mut(r.main).unwrap().motor = Some(Motor { speed: omega, max: 5000.0, one_way: false });
+    // Spin up, then measure over a full revolution at speed.
+    w.step((0.15 / h) as u32);
+    let wrist0 = Vector::new(0.0, w.body(r.piston).unwrap().x.y, 0.0);
+    let _ = wrist0;
+    let piston_com_y = PartShape::Piston { d: s.bore - 0.0001, ch: s.ch, rw: fo_mech::rod_dims(fo_mech::crank_dims(0.5 * s.stroke, s.rj, s.lp).rp, s.lp - 0.002).rs }
+        .mass_props(1.0)
+        .com[1];
+    let (rr, l) = (0.5 * s.stroke, s.rod);
+    let mut worst: f64 = 0.0;
+    let mut worst_joint: f64 = 0.0;
+    let mut speed_err: f64 = 0.0;
+    let n = ((2.0 * PI / omega) / h).ceil() as u32 + 1;
+    for _ in 0..n {
+        w.step(1);
+        let crank = w.body(r.crank).unwrap();
+        // Crank angle from the crank body's orientation.
+        let pin_dir = crank.q * Vector::Y;
+        let a = (-pin_dir.x).atan2(pin_dir.y);
+        let exact = rr * a.cos() + (l * l - rr * rr * a.sin() * a.sin()).sqrt();
+        let y = w.body(r.piston).unwrap().x.y - piston_com_y;
+        worst = worst.max((y - exact).abs());
+        // Separation at the big end.
+        let rod = w.body(r.rod).unwrap();
+        let j = w.joint(r.big_end).unwrap();
+        let pa = crank.x + crank.q * j.la;
+        let pb = rod.x + rod.q * j.lb;
+        worst_joint = worst_joint.max((pa - pb).length());
+        speed_err = speed_err.max((w.joint(r.main).unwrap().rate - omega).abs() / omega);
+    }
+    Outcome {
+        pass: worst <= num(tol, "position_m") && worst_joint <= num(tol, "joint_gap_m"),
+        detail: format!(
+            "at {rpm:.0} rpm: piston within {:.4} mm of theory, big-end gap ≤ {:.4} mm, speed held to {:.2} %",
+            worst * 1e3,
+            worst_joint * 1e3,
+            speed_err * 100.0
+        ),
+    }
+}
+
+/// A flywheel on a hinge: a torque-limited motor spins it up (ω = τ·t / I), then bearing friction stops it (t = I·ω / τf).
+pub fn motor_and_coast(p: &Value, tol: &Value) -> Outcome {
+    let h = num(p, "h");
+    let tau = num(p, "torque");
+    let target = num(p, "speed");
+    let tf = num(p, "friction");
+    let mut w = World::empty(h);
+    w.ambient.gravity = [0.0; 3];
+    let (id, mp) = w.add_part(PartShape::Cylinder { r: 0.09, h: 0.022 }, 7200.0, steel(), Vector::ZERO, Rotation::from_rotation_x(PI / 2.0));
+    let j = w.add_joint(JointKind::Hinge, 0, id, Vector::ZERO, Vector::Z);
+    let i = mp.inertia[1];
+    w.joint_mut(j).unwrap().motor = Some(Motor { speed: target, max: tau, one_way: true });
+    let t_half = 0.5 * i * target / tau;
+    w.step((t_half / h).round() as u32);
+    let w_half = w.joint(j).unwrap().rate;
+    let e1 = (w_half - 0.5 * target).abs() / (0.5 * target);
+    w.step((t_half / h).round() as u32 + (0.2 / h) as u32);
+    let w_full = w.joint(j).unwrap().rate;
+    let e2 = (w_full - target).abs() / target;
+    // Motor off, bearing friction on: time to stop.
+    {
+        let jj = w.joint_mut(j).unwrap();
+        jj.motor = None;
+        jj.friction = tf;
+    }
+    let exact_stop = i * w_full / tf;
+    let mut t = 0.0;
+    while w.joint(j).unwrap().rate > 1e-6 && t < 3.0 * exact_stop {
+        w.step(1);
+        t += h;
+    }
+    let e3 = (t - exact_stop).abs() / exact_stop;
+    let rel = num(tol, "rel");
+    Outcome {
+        pass: e1 <= rel && e2 <= rel && e3 <= rel,
+        detail: format!(
+            "spin-up {:.2} rad/s at t½ (theory {:.2}), holds {:.2} rad/s, coasts to rest in {:.3} s (theory {:.3} s)",
+            w_half,
+            0.5 * target,
+            w_full,
+            t,
+            exact_stop
+        ),
+    }
+}
+
+fn spin_rig(ideal: bool, phase: f64) -> (World, rig::Rig) {
+    let mut w = World::empty(1.0 / 2000.0);
+    let mut s = RigSpec::bench_single(Vector::ZERO);
+    s.friction = false;
+    s.phase = phase;
+    s.settings.ideal = ideal;
+    s.settings.ignition = false;
+    s.intake.lift = 0.0;
+    s.exhaust.lift = 0.0;
+    let r = rig::build(&mut w, &s, true);
+    (w, r)
+}
+
+/// Valves shut, no heat loss, constant γ: compression and expansion are reversible, so
+/// p·V^γ stays constant and gas + mechanism keep their total energy.
+pub fn motored_adiabatic(p: &Value, tol: &Value) -> Outcome {
+    let (mut w, r) = spin_rig(true, 200.0);
+    let omega = num(p, "rpm") * PI / 30.0;
+    w.joint_mut(r.main).unwrap().motor = Some(Motor { speed: omega, max: 200.0, one_way: false });
+    w.step(400);
+    w.joint_mut(r.main).unwrap().motor = None;
+    // Gas, mechanism, and the work the atmosphere does on the underside of the piston.
+    let total = |w: &World| {
+        let (k, pe) = w.energy();
+        let g = &w.engine(r.engine).unwrap().gas;
+        k + pe + g.u + w.ambient.pressure_pa * g.v
+    };
+    let pv = |w: &World| {
+        let g = &w.engine(r.engine).unwrap().gas;
+        g.p() * g.v.powf(1.4)
+    };
+    let e0 = total(&w);
+    let c0 = pv(&w);
+    let mut worst_pv: f64 = 0.0;
+    let mut p_max: f64 = 0.0;
+    let revs = num(p, "revolutions");
+    let n = (revs * 2.0 * PI / omega * 2000.0) as u32;
+    for _ in 0..n {
+        w.step(1);
+        worst_pv = worst_pv.max((pv(&w) - c0).abs() / c0);
+        p_max = p_max.max(w.engine(r.engine).unwrap().gas.p());
+    }
+    let de = (total(&w) - e0).abs() / e0.abs();
+    let swing = w.engine(r.engine).unwrap().gas.u;
+    let de_rel_gas = (total(&w) - e0).abs() / swing;
+    Outcome {
+        pass: worst_pv <= num(tol, "pv_rel") && de_rel_gas <= num(tol, "energy_rel"),
+        detail: format!(
+            "peak {:.2} bar; p·V^γ held to {:.3} %; energy drift {:.3} % of gas energy over {revs:.0} rev ({:.1e} of total)",
+            p_max / 1e5,
+            worst_pv * 100.0,
+            de_rel_gas * 100.0,
+            de
+        ),
+    }
+}
+
+/// Air-standard Otto cycle: heat added at TDC, adiabatic strokes. Efficiency 1 − r^(1−γ).
+pub fn otto_cycle(p: &Value, tol: &Value) -> Outcome {
+    let (mut w, r) = spin_rig(true, 250.0);
+    {
+        let e = w.engine_mut(r.engine).unwrap();
+        e.gas.s.ignition = true;
+        e.gas.s.advance = 0.0;
+        e.gas.s.ideal_burn = num(p, "burn_s");
+        let air = e.gas.cyl[0];
+        e.gas.cyl[1] = air / (14.7 * num(p, "lambda"));
+    }
+    let omega = num(p, "rpm") * PI / 30.0;
+    w.joint_mut(r.main).unwrap().motor = Some(Motor { speed: omega, max: 500.0, one_way: false });
+    let angle = |w: &World| w.engine(r.engine).unwrap().cycle_angle(&w.joints);
+    // Run to just past BDC before compression (φ = 540°), note the work so far.
+    let mut guard = 0;
+    while !(angle(&w) > 541.0 && angle(&w) < 560.0) && guard < 20000 {
+        w.step(1);
+        guard += 1;
+    }
+    let w540 = w.engine(r.engine).unwrap().gas.cycle.work;
+    // Through TDC (heat added) to BDC after expansion (φ = 180°), where the cycle closes.
+    let cycles0 = w.engine(r.engine).unwrap().gas.cycles;
+    guard = 0;
+    while w.engine(r.engine).unwrap().gas.cycles == cycles0 && guard < 20000 {
+        w.step(1);
+        guard += 1;
+    }
+    let e = w.engine(r.engine).unwrap();
+    let w_cycle = e.gas.last.work - w540;
+    let q = e.gas.last.heat_released;
+    let eff = w_cycle / q;
+    let vd = e.gas.geo.displacement;
+    let vc = RigSpec::bench_single(Vector::ZERO).chamber + e.area * 0.0008;
+    let cr = (vd + vc) / vc;
+    let exact = 1.0 - cr.powf(1.0 - 1.4);
+    let rel = (eff - exact) / exact;
+    Outcome {
+        pass: rel.abs() <= num(tol, "rel"),
+        detail: format!("efficiency {:.2} %, theory {:.2} % at r = {:.2} ({:+.2} %)", eff * 100.0, exact * 100.0, cr, rel * 100.0),
+    }
+}
+
+/// The full model: start the bench single with its starter, open the throttle, load it on
+/// the brake, then average the fired cycles of the last second.
+pub fn fired_engine(p: &Value, tol: &Value) -> Outcome {
+    let mut w = World::empty(1.0 / 2000.0);
+    let s = RigSpec::bench_single(Vector::ZERO);
+    let r = rig::build(&mut w, &s, true);
+    rig::starter(&mut w, &r, true, 40.0, 400.0);
+    w.step((num(p, "crank_s") * 2000.0) as u32);
+    rig::starter(&mut w, &r, false, 0.0, 0.0);
+    w.step(1000);
+    let load = num(p, "load_nm");
+    w.joint_mut(r.main).unwrap().brake = load;
+    let settle = num(p, "t") - num(p, "crank_s") - 0.5 - 1.0;
+    w.step((settle * 2000.0) as u32);
+    // Average over one more second.
+    let mut acc = fo_mech::fo_thermo::CycleStats::default();
+    let (mut fired, mut cycles, mut rate, mut steps) = (0u32, 0u32, 0.0, 0u32);
+    let mut seen = w.engine(r.engine).unwrap().gas.cycles;
+    for _ in 0..2000 {
+        w.step(1);
+        rate += w.joint(r.main).unwrap().rate;
+        steps += 1;
+        let g = &w.engine(r.engine).unwrap().gas;
+        if g.cycles != seen {
+            seen = g.cycles;
+            cycles += 1;
+            let l = g.last;
+            if l.fired {
+                fired += 1;
+                acc.work += l.work;
+                acc.fuel_trapped += l.fuel_trapped;
+                acc.air_trapped += l.air_trapped;
+                acc.peak_p += l.peak_p;
+                acc.peak_deg += l.peak_deg;
+                acc.ex_heat += l.ex_heat;
+                acc.ex_mass += l.ex_mass;
+            }
+        }
+    }
+    let e = w.engine(r.engine).unwrap();
+    let rpm = rate / steps as f64 * 30.0 / PI;
+    let n = fired.max(1) as f64;
+    let vd = e.gas.geo.displacement;
+    let imep = acc.work / n / vd;
+    // Indicated fuel conversion efficiency: work per unit of fuel energy taken in (Heywood eq. 2.24).
+    let eta = if acc.fuel_trapped > 0.0 { acc.work / (acc.fuel_trapped * e.gas.fuel.lhv) } else { 0.0 };
+    let rho = 101_325.0 / (287.05 * 293.15);
+    let ve = acc.air_trapped / n / (rho * vd);
+    let power = load * rpm * PI / 30.0;
+    let lambda = if acc.fuel_trapped > 0.0 { acc.air_trapped / (acc.fuel_trapped * 14.7) } else { 0.0 };
+    let in_range = |v: f64, k: &str| {
+        let r = &tol[k];
+        v >= r[0].as_f64().unwrap() && v <= r[1].as_f64().unwrap()
+    };
+    let pass = fired * 10 >= cycles * 9
+        && in_range(rpm, "rpm")
+        && in_range(imep / 1e5, "imep_bar")
+        && in_range(eta, "indicated_eff")
+        && in_range(ve, "vol_eff");
+    Outcome {
+        pass,
+        detail: format!(
+            "{:.0} rpm under {load} N·m ({:.2} kW); fired {fired}/{cycles}; IMEP {:.2} bar; indicated eff. {:.1} %; vol. eff. {:.0} %; λ {:.2}; peak {:.0} bar at {:.0}° ATDC; exhaust {:.0} K",
+            rpm,
+            power / 1e3,
+            imep / 1e5,
+            eta * 100.0,
+            ve * 100.0,
+            lambda,
+            acc.peak_p / n / 1e5,
+            acc.peak_deg / n,
+            if acc.ex_mass > 0.0 { acc.ex_heat / acc.ex_mass } else { 0.0 }
+        ),
+    }
+}

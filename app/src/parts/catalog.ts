@@ -1,5 +1,6 @@
-// Stock materials and parts for Sprint 1.
+// Stock materials and parts, and the engine kit's parts.
 // Sizes are SI metres internally; the UI shows mm or inches.
+import { KIT, engineInfo } from '../engine/kit';
 
 export type ShapeKind = 0 | 1 | 2 | 3 | 4; // cylinder, tube, block, ball, hex (kernel codes)
 
@@ -55,6 +56,24 @@ export interface PartSpec {
   kind: ShapeKind;
   dims: [number, number, number];
   material: string;
+  /** Engine kit part: its slot in the engine (see engine/kit.ts). Its shape comes from the kernel. */
+  kit?: number;
+}
+
+/** The spec of an engine kit part. */
+export function kitSpec(slot: number): PartSpec {
+  const k = KIT[slot];
+  return { name: k.name, kind: 2, dims: [0, 0, 0], material: k.material, kit: slot };
+}
+
+/** Kernel shape code of a spec (stock codes 0–4; kit parts may be crank 5, rod 6, piston 7). */
+export function kernelCode(s: PartSpec): number {
+  return s.kit != null ? engineInfo()!.slots[s.kit].code : s.kind;
+}
+
+/** Density the kernel gets for a spec: the material's, or a kit part's effective density. */
+export function kernelDensity(s: PartSpec): number {
+  return s.kit != null ? engineInfo()!.slots[s.kit].density : materialByKey(s.material).density;
 }
 
 export const PRESETS: PartSpec[] = [
@@ -72,6 +91,7 @@ export const PRESETS: PartSpec[] = [
 
 /** Kernel parameters (radii, half-sizes are handled in the kernel) from a spec. */
 export function kernelParams(s: PartSpec): [number, number, number] {
+  if (s.kit != null) return engineInfo()!.slots[s.kit].params;
   const [a, b, c] = s.dims;
   switch (s.kind) {
     case 0: return [a / 2, b, 0];
@@ -84,6 +104,7 @@ export function kernelParams(s: PartSpec): [number, number, number] {
 
 /** Plain-language check before anything reaches the kernel. */
 export function specProblem(s: PartSpec): string | null {
+  if (s.kit != null) return s.kit >= 0 && s.kit < KIT.length && engineInfo() ? null : 'Unknown engine part.';
   const def = SHAPES.find((d) => d.kind === s.kind)!;
   for (let i = 0; i < 3; i++) {
     if (!def.dims[i]) continue;
@@ -97,6 +118,7 @@ export function specProblem(s: PartSpec): string | null {
 
 /** Longest extent, used for spawn height and focus distance. */
 export function extent(s: PartSpec): number {
+  if (s.kit != null) return kitExtent[s.kit] ?? 0.1;
   const [a, b, c] = s.dims;
   switch (s.kind) {
     case 0: return Math.max(a, b);
@@ -127,7 +149,11 @@ export function fmtMass(kg: number, u: Units): string {
   return kg < 1 ? `${(kg * 1000).toFixed(1)} g` : `${kg.toFixed(3)} kg`;
 }
 
+/** Longest extent of each kit part, filled in when its mesh is first built. */
+export const kitExtent: number[] = [];
+
 export function describeSize(s: PartSpec, u: Units): string {
+  if (s.kit != null) return KIT[s.kit].blurb;
   const [a, b, c] = s.dims;
   const L = (v: number) => fmtLenBare(v, u);
   const unit = u === 'in' ? 'in' : 'mm';

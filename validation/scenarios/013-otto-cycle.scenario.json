@@ -1,0 +1,13 @@
+{
+  "name": "Air-standard Otto cycle in the running crank train",
+  "kind": "otto_cycle",
+  "reference": "η = 1 − r^(1−γ) for heat added at TDC between adiabatic strokes",
+  "params": {
+    "rpm": 1500,
+    "lambda": 1.5,
+    "burn_s": 0.0003
+  },
+  "tolerance": {
+    "rel": 0.02
+  }
+}

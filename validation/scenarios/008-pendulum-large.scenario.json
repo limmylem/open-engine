@@ -1,0 +1,14 @@
+{
+  "name": "Bar pendulum on a hinge, 90° swing",
+  "kind": "pendulum",
+  "reference": "Large-amplitude period by the complete elliptic integral",
+  "params": {
+    "h": 0.0005,
+    "amplitude_deg": 90,
+    "periods": 5
+  },
+  "tolerance": {
+    "period_rel": 0.003,
+    "energy_rel": 0.02
+  }
+}

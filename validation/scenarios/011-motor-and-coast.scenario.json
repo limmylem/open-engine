@@ -1,0 +1,14 @@
+{
+  "name": "Flywheel: torque-limited motor spin-up, then bearing-friction coast-down",
+  "kind": "motor_and_coast",
+  "reference": "ω = τ·t / I while the motor is at its torque limit; stop time I·ω / τ_friction",
+  "params": {
+    "h": 0.0005,
+    "torque": 2.0,
+    "speed": 100.0,
+    "friction": 0.1
+  },
+  "tolerance": {
+    "rel": 0.01
+  }
+}

@@ -1,17 +1,21 @@
 // Editor state and every action that changes the bench (all undoable where it matters).
 import * as THREE from 'three';
 import { create } from 'zustand';
+import { CONTROL, decodeState, engineInfo, KIT, SLOT, SLOTS, type EngineState } from './engine/kit';
 import type { KernelClient, MassProps } from './kernel/client';
 import type { Pose } from './kernel/protocol';
-import { extent, kernelParams, materialByKey, specProblem, type PartSpec, type Units } from './parts/catalog';
-import type { Bench3D } from './scene/bench3d';
+import { extent, kernelCode, kernelDensity, kernelParams, kitSpec, materialByKey, specProblem, type PartSpec, type Units } from './parts/catalog';
+import type { Bench3D, SnapHint } from './scene/bench3d';
 import type { CamState } from './scene/camera';
+import { disposeObject, partMesh } from './scene/parts';
 
 export interface PartRec {
   uid: number;
   kid: number;
   spec: PartSpec;
   mass: MassProps | null;
+  /** Fitted to the engine (its kernel body is then part of the engine). */
+  fitted?: boolean;
 }
 
 interface Item {
@@ -20,7 +24,7 @@ interface Item {
   pose: Pose;
 }
 
-type Entry = { type: 'add' | 'remove'; items: Item[] };
+type Entry = { type: 'add' | 'remove'; items: Item[] } | { type: 'fit' | 'unfit'; uid: number };
 
 export interface State {
   ready: boolean;
@@ -40,6 +44,12 @@ export interface State {
   future: Entry[];
   help: boolean;
   sheet: 'parts' | 'inspect' | null;
+  /** The engine's castings drawn cut open. */
+  cutaway: boolean;
+  /** Last word from the engine stand (why a part would not fit, and so on). */
+  note: string | null;
+  /** Tutorial step, or null when the tutorial is closed. */
+  tutorial: number | null;
 }
 
 export const useStore = create<State>(() => ({
@@ -58,6 +68,9 @@ export const useStore = create<State>(() => ({
   future: [],
   help: false,
   sheet: null,
+  cutaway: true,
+  note: null,
+  tutorial: null,
 }));
 
 const set = useStore.setState;
@@ -100,7 +113,7 @@ function dropPose(spec: PartSpec): Pose {
 }
 
 async function spawn(uid: number, spec: PartSpec, pose: Pose, vel?: [number, number, number, number, number, number]) {
-  const { id, mass } = await kernel.add(spec.kind, kernelParams(spec), materialByKey(spec.material).density, surface(spec), pose, vel);
+  const { id, mass } = await kernel.add(kernelCode(spec), kernelParams(spec), kernelDensity(spec), surface(spec), pose, vel);
   if (!id) throw new Error('The kernel rejected this part.');
   view.addPart(uid, id, spec);
   view.setPose(uid, pose.p, pose.q);
@@ -129,6 +142,8 @@ export async function addPart(spec: PartSpec, pose?: Pose): Promise<number | nul
 }
 
 export function removeParts(uids: number[]) {
+  // Fitted parts come off the engine first (see unfitPart); they are not thrown away from it.
+  uids = uids.filter((u) => !get().parts.find((p) => p.uid === u)?.fitted);
   if (!uids.length) return;
   const items = despawn(uids);
   set((s) => ({ past: [...s.past, { type: 'remove', items }], future: [] }));
@@ -136,14 +151,28 @@ export function removeParts(uids: number[]) {
 
 export function removeSelected() {
   const s = get().selected;
-  if (s != null) removeParts([s]);
+  if (s == null) return;
+  if (get().parts.find((p) => p.uid === s)?.fitted) unfitPart(s);
+  else removeParts([s]);
 }
 
 export function clearBench() {
+  if (get().parts.some((p) => p.fitted)) {
+    // The engine comes apart with everything else; this cannot be undone.
+    kernel.clear();
+    get().parts.forEach((p) => view.removePart(p.uid));
+    set({ parts: [], selected: null, past: [], future: [], note: null });
+    return;
+  }
   removeParts(get().parts.map((p) => p.uid));
 }
 
 async function apply(entry: Entry, forward: boolean): Promise<Entry> {
+  if ('uid' in entry) {
+    const fit = (entry.type === 'fit') === forward;
+    await (fit ? fitPart(entry.uid, false) : unfitPart(entry.uid, false));
+    return entry;
+  }
   const adding = (entry.type === 'add') === forward;
   if (adding) {
     for (const it of entry.items) await spawn(it.uid, it.spec, it.pose);
@@ -217,33 +246,257 @@ export function focusSelected() {
   view.focus(rec?.uid ?? null, rec ? extent(rec.spec) : 0);
 }
 
+// ---------- the engine ----------
+
+export function engineState(): EngineState | null {
+  return kernel ? decodeState(kernel.snap.asm) : null;
+}
+
+/** Why a part cannot be fitted yet (the first part it needs that is missing), or null. */
+export function fitProblem(slot: number): string | null {
+  const info = engineInfo();
+  const st = engineState();
+  if (!info || !st) return 'The engine stand is not ready.';
+  if (st.fitted[slot]) return 'Already fitted.';
+  const need = info.slots[slot].needs.find((n) => !st.fitted[n]);
+  return need == null ? null : `Fit the ${KIT[need].name.toLowerCase()} first.`;
+}
+
+/** Why a fitted part cannot come off yet (a part fitted on top of it), or null. */
+export function unfitProblem(slot: number): string | null {
+  const info = engineInfo();
+  const st = engineState();
+  if (!info || !st) return null;
+  const on = info.slots.findIndex((g, i) => st.fitted[i] && g.needs.includes(slot));
+  return on < 0 ? null : `Take off the ${KIT[on].name.toLowerCase()} first.`;
+}
+
+function quat(e: THREE.Euler): [number, number, number, number] {
+  const q = new THREE.Quaternion().setFromEuler(e);
+  return [q.x, q.y, q.z, q.w];
+}
+
+/** Where a part's kernel body sits once fitted, given the crank angle now. */
+export function socketPose(slot: number): Pose {
+  const info = engineInfo()!;
+  const c = new THREE.Vector3(...info.center);
+  const g = info.slots[slot];
+  const alpha = THREE.MathUtils.degToRad(engineState()?.crank ?? 0);
+  const r = info.stroke / 2, l = info.rod;
+  const pin = new THREE.Vector3(-r * Math.sin(alpha), r * Math.cos(alpha), 0);
+  const beta = Math.asin((-r / l) * Math.sin(alpha));
+  const wrist = new THREE.Vector3(0, r * Math.cos(alpha) + l * Math.cos(beta), 0);
+  const com = (s: number) => new THREE.Vector3(...info.pieces.get(s)!.com);
+  switch (slot) {
+    case SLOT.crankshaft: return { p: [c.x, c.y, c.z], q: [0, 0, 0, 1] };
+    case SLOT.rod: {
+      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), beta);
+      const p = c.clone().add(pin).add(com(SLOT.rod).applyQuaternion(q));
+      return { p: [p.x, p.y, p.z], q: [q.x, q.y, q.z, q.w] };
+    }
+    case SLOT.piston: {
+      const p = c.clone().add(wrist).add(com(SLOT.piston));
+      return { p: [p.x, p.y, p.z], q: [0, 0, 0, 1] };
+    }
+    case SLOT.flywheel: {
+      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), alpha).multiply(new THREE.Quaternion(...g.rot));
+      return { p: [c.x + g.at[0], c.y + g.at[1], c.z + g.at[2]], q: [q.x, q.y, q.z, q.w] };
+    }
+    default:
+      return { p: [c.x + g.at[0], c.y + g.at[1], c.z + g.at[2]], q: [...g.rot] };
+  }
+}
+
+/** How close (m) a held part must come to its place on the engine to snap into it. */
+const SNAP_RANGE = 0.09;
+
+export function snapHint(uid: number, at: THREE.Vector3): SnapHint | null {
+  const rec = get().parts.find((p) => p.uid === uid);
+  if (!rec || rec.fitted || rec.spec.kit == null || fitProblem(rec.spec.kit)) return null;
+  const s = socketPose(rec.spec.kit);
+  return at.distanceTo(new THREE.Vector3(...s.p)) < SNAP_RANGE ? s : null;
+}
+
+const uidOf = (slot: number) => get().parts.find((p) => p.spec.kit === slot)?.uid;
+
+/** Fit a loose kit part to the engine. */
+export async function fitPart(uid: number, record = true): Promise<boolean> {
+  const rec = get().parts.find((p) => p.uid === uid);
+  if (!rec || rec.spec.kit == null || rec.fitted) return false;
+  const slot = rec.spec.kit;
+  const why = fitProblem(slot);
+  if (why) {
+    set({ note: why });
+    return false;
+  }
+  const before = poseOf(rec.kid);
+  kernel.remove([rec.kid]);
+  const id = (await kernel.call('fo_asm_install', slot)) as number;
+  if (id <= 0) {
+    // Should not happen (we checked first): put the part back where it was.
+    const { id: back } = await kernel.add(kernelCode(rec.spec), kernelParams(rec.spec), kernelDensity(rec.spec), surface(rec.spec), before ?? kitPose(slot));
+    view.rebind(uid, back, false, false);
+    set((s) => ({ parts: s.parts.map((p) => (p.uid === uid ? { ...p, kid: back } : p)), note: 'That part would not fit.' }));
+    return false;
+  }
+  placeFitted(uid, slot, id);
+  set((s) => ({
+    parts: s.parts.map((p) => (p.uid === uid ? { ...p, kid: id, fitted: true } : p)),
+    note: `${KIT[slot].name} fitted.`,
+    ...(record ? { past: [...s.past, { type: 'fit' as const, uid }], future: [] } : {}),
+  }));
+  return true;
+}
+
+function placeFitted(uid: number, slot: number, id: number) {
+  const info = engineInfo()!;
+  const fixed = !info.slots[slot].moves;
+  view.rebind(uid, id, fixed, true);
+  const s = socketPose(slot);
+  view.setPose(uid, s.p, s.q);
+}
+
+/** Take a part off the engine; it goes back to its place at the front of the bench. */
+export async function unfitPart(uid: number, record = true): Promise<boolean> {
+  const rec = get().parts.find((p) => p.uid === uid);
+  if (!rec || rec.spec.kit == null || !rec.fitted) return false;
+  const slot = rec.spec.kit;
+  const why = unfitProblem(slot);
+  if (why) {
+    set({ note: why });
+    return false;
+  }
+  const r = await kernel.list('fo_asm_remove', slot);
+  if (r[0] !== 0) {
+    set({ note: unfitProblem(slot) ?? 'That part will not come off yet.' });
+    return false;
+  }
+  const pose = kitPose(slot);
+  const { id, mass } = await kernel.add(kernelCode(rec.spec), kernelParams(rec.spec), kernelDensity(rec.spec), surface(rec.spec), pose);
+  view.rebind(uid, id, false, false);
+  view.setPose(uid, pose.p, pose.q);
+  set((s) => ({
+    parts: s.parts.map((p) => (p.uid === uid ? { ...p, kid: id, fitted: false, mass: mass ?? p.mass } : p)),
+    note: `${KIT[slot].name} taken off.`,
+    ...(record ? { past: [...s.past, { type: 'unfit' as const, uid }], future: [] } : {}),
+  }));
+  return true;
+}
+
+const restOffset: number[] = [];
+
+/** A kit part's place in the tray at the front of the bench, resting on the bench. */
+export function kitPose(slot: number): Pose {
+  const k = KIT[slot];
+  const e = k.lying === 'flat' ? new THREE.Euler(Math.PI / 2, 0, 0) : k.lying === 'side' ? new THREE.Euler(0, 0, Math.PI / 2) : new THREE.Euler();
+  if (restOffset[slot] == null) {
+    const m = partMesh(kitSpec(slot));
+    m.quaternion.setFromEuler(e);
+    m.updateMatrixWorld(true);
+    restOffset[slot] = -new THREE.Box3().setFromObject(m).min.y;
+    disposeObject(m);
+  }
+  const top = view.bench.topY;
+  return { p: [k.tray[0], top + restOffset[slot] + 0.003, k.tray[1]], q: quat(e) };
+}
+
+/** Put any kit part that is not on the bench (or on the engine) back in the tray. */
+export async function layoutKit() {
+  const have = new Set(get().parts.filter((p) => p.spec.kit != null).map((p) => p.spec.kit));
+  const items: Item[] = [];
+  for (let slot = 0; slot < SLOTS; slot++) {
+    if (have.has(slot)) continue;
+    const uid = nextUid++;
+    const pose = kitPose(slot);
+    await spawn(uid, kitSpec(slot), pose);
+    items.push({ uid, spec: kitSpec(slot), pose });
+  }
+  if (items.length) set((s) => ({ past: [...s.past, { type: 'add', items }], future: [] }));
+}
+
+/** Select a kit part, wherever it is. */
+export function selectSlot(slot: number) {
+  const u = uidOf(slot);
+  if (u != null) select(u);
+}
+
+export function setControl(key: number, value: number) {
+  kernel.call('fo_asm_set', key, value);
+}
+
+export function setCutaway(on: boolean) {
+  set({ cutaway: on });
+  view.setCutaway(on);
+}
+
+export { CONTROL };
+
 // ---------- saving ----------
 
 export interface Saved {
-  v: 1;
-  parts: { spec: PartSpec; pose: Pose }[];
+  v: 1 | 2;
+  parts: { spec: PartSpec; pose: Pose; fitted?: boolean }[];
   units: Units;
   grid: boolean;
   cam?: CamState;
+  engine?: { throttle: number; afr: number; advance: number; choke: boolean; brake: number; fuel: number };
+  cutaway?: boolean;
+  tutorial?: number | null;
 }
 
 export function saveState(): Saved {
   const s = get();
+  const st = engineState();
   return {
-    v: 1,
-    parts: s.parts.map((p) => ({ spec: p.spec, pose: poseOf(p.kid) ?? { p: [0, 1, 0], q: [0, 0, 0, 1] } })),
+    v: 2,
+    parts: s.parts.map((p) => ({ spec: p.spec, pose: poseOf(p.kid) ?? { p: [0, 1, 0], q: [0, 0, 0, 1] }, fitted: p.fitted || undefined })),
     units: s.units,
     grid: s.grid,
     cam: view ? structuredClone(view.cad.goal) : undefined,
+    engine: st ? { throttle: st.throttle, afr: st.afr, advance: st.advance, choke: st.choke, brake: st.brake, fuel: st.fuel } : undefined,
+    cutaway: s.cutaway,
+    tutorial: s.tutorial,
   };
 }
 
 export async function restore(d: Saved) {
   setUnits(d.units === 'in' ? 'in' : 'mm');
   setGrid(d.grid !== false);
+  const fitted: { spec: PartSpec }[] = [];
   for (const p of d.parts ?? []) {
     if (specProblem(p.spec)) continue;
+    if (p.fitted && p.spec.kit != null) {
+      fitted.push(p);
+      continue;
+    }
     await spawn(nextUid++, p.spec, p.pose);
   }
-  set({ selected: null, past: [], future: [], booted: true });
+  // Rebuild the engine in the order it goes together.
+  fitted.sort((a, b) => a.spec.kit! - b.spec.kit!);
+  for (const p of fitted) {
+    const slot = p.spec.kit!;
+    const id = (await kernel.call('fo_asm_install', slot)) as number;
+    if (id <= 0) {
+      await spawn(nextUid++, p.spec, kitPose(slot));
+      continue;
+    }
+    const uid = nextUid++;
+    const mass = await kernel.mass(kernelCode(p.spec), kernelParams(p.spec), kernelDensity(p.spec));
+    view.addPart(uid, id, p.spec);
+    set((s) => ({ parts: [...s.parts, { uid, kid: id, spec: p.spec, mass, fitted: true }] }));
+    placeFitted(uid, slot, id);
+  }
+  const e = d.engine;
+  if (e) {
+    setControl(CONTROL.throttle, e.throttle);
+    setControl(CONTROL.afr, e.afr);
+    setControl(CONTROL.advance, e.advance);
+    setControl(CONTROL.choke, e.choke ? 1 : 0);
+    setControl(CONTROL.brake, e.brake);
+    // The tank starts full; take out what was used.
+    const info = engineInfo();
+    if (info && e.fuel < info.tankKg) await kernel.call('fo_asm_set', CONTROL.refuel, -1);
+  }
+  setCutaway(d.cutaway !== false);
+  set({ selected: null, past: [], future: [], booted: true, tutorial: d.tutorial === undefined ? 0 : d.tutorial });
 }

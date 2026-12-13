@@ -1,0 +1,14 @@
+{
+  "name": "Block on a frictionless slider down a 30° incline",
+  "kind": "slider_incline",
+  "reference": "s = ½·g·sin θ·t²; no drift off the slider axis",
+  "params": {
+    "h": 0.0005,
+    "angle_deg": 30,
+    "t": 0.5
+  },
+  "tolerance": {
+    "rel": 0.002,
+    "off_axis_m": 1e-06
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "Motored engine, valves shut, constant γ: reversible compression",
+  "kind": "motored_adiabatic",
+  "reference": "p·V^γ constant; gas + mechanism energy conserved",
+  "params": {
+    "rpm": 1500,
+    "revolutions": 20
+  },
+  "tolerance": {
+    "pv_rel": 0.01,
+    "energy_rel": 0.005
+  }
+}

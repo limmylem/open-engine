@@ -15,6 +15,7 @@
 //! gain nor drain energy. Bodies that no constraint touched this substep keep their
 //! end-of-step velocities instead of recovering them from positions.
 
+use crate::joint::{Frame, Joint, JointKind, WORLD};
 use crate::mass::{MassProps, PartShape};
 use fo_core::Ambient;
 use parry3d_f64::math::{Pose, Rotation, Vector};
@@ -66,9 +67,17 @@ pub struct Body {
     pub surface: Surface,
     pub asleep: bool,
     pub in_contact: bool,
+    /// Bodies sharing a non-zero group never collide with each other (an engine's moving parts and its housing).
+    pub group: u32,
+    /// A static body the app bolted to the bench (crankcase, cylinder, head); removable.
+    pub fixture: bool,
+    /// External force applied at the centre of mass this substep (gas pressure on a piston).
+    pub f_ext: Vector,
+    /// Held by at least one joint.
+    pub jointed: bool,
     sleep_timer: f64,
-    x_prev: Vector,
-    q_prev: Rotation,
+    pub(crate) x_prev: Vector,
+    pub(crate) q_prev: Rotation,
     v_pre: Vector,
     w_pre: Vector,
     acc: Vector,
@@ -96,6 +105,10 @@ impl Body {
             surface,
             asleep: false,
             in_contact: false,
+            group: 0,
+            fixture: false,
+            f_ext: Vector::ZERO,
+            jointed: false,
             sleep_timer: 0.0,
             x_prev: x,
             q_prev: Rotation::IDENTITY,
@@ -117,7 +130,7 @@ impl Body {
     }
 
     /// Acts as immovable this substep (static, or asleep).
-    fn frozen(&self) -> bool {
+    pub(crate) fn frozen(&self) -> bool {
         self.inv_mass == 0.0 || self.asleep
     }
 
@@ -132,7 +145,7 @@ impl Body {
         self.aabb_max = a.maxs + m;
     }
 
-    fn inv_i_world(&self, a: Vector) -> Vector {
+    pub(crate) fn inv_i_world(&self, a: Vector) -> Vector {
         if self.frozen() {
             return Vector::ZERO;
         }
@@ -143,7 +156,7 @@ impl Body {
         q * (self.inv_inertia * (q.conjugate() * a))
     }
 
-    fn gen_inv_mass(&self, r: Vector, n: Vector) -> f64 {
+    pub(crate) fn gen_inv_mass(&self, r: Vector, n: Vector) -> f64 {
         if self.frozen() {
             return 0.0;
         }
@@ -152,7 +165,7 @@ impl Body {
     }
 
     /// Positional correction P (kg·m) applied at offset r from the centre of mass.
-    fn apply_correction(&mut self, r: Vector, p: Vector) {
+    pub(crate) fn apply_correction(&mut self, r: Vector, p: Vector) {
         if self.frozen() {
             return;
         }
@@ -163,7 +176,18 @@ impl Body {
         self.q = (self.q + dq * 0.5).normalize();
     }
 
-    fn apply_impulse(&mut self, r: Vector, j: Vector) {
+    /// Pure rotational correction by angular "impulse" p (kg·m²·rad).
+    pub(crate) fn apply_rotation(&mut self, p: Vector) {
+        if self.frozen() {
+            return;
+        }
+        self.corrected = true;
+        let th = self.inv_i_world(p);
+        let dq = Rotation::from_xyzw(th.x, th.y, th.z, 0.0) * self.q;
+        self.q = (self.q + dq * 0.5).normalize();
+    }
+
+    pub(crate) fn apply_impulse(&mut self, r: Vector, j: Vector) {
         if self.frozen() {
             return;
         }
@@ -213,12 +237,23 @@ const HAND_FREQ_HZ: f64 = 5.0;
 pub struct World {
     pub ambient: Ambient,
     pub bodies: Vec<Body>,
+    pub joints: Vec<Joint>,
+    pub engines: Vec<crate::engine::Engine>,
     pub h: f64,
+    /// Inner substeps per step of `h` (raised while an engine runs: a crank at
+    /// 4,000 rpm turns 12° in 0.5 ms, too far for one constraint solve).
+    pub micro: u32,
+    /// Position passes over the joints per substep (closed loops like a crank train converge faster).
+    pub joint_iters: u32,
     pub steps: u64,
     pub grab: Option<Grab>,
     next_id: u32,
+    next_joint: u32,
+    next_engine: u32,
     contacts: Vec<Contact>,
     manifold: ContactManifold<(), ()>,
+    no_collide: Vec<(u32, u32)>,
+    dirty: bool,
 }
 
 impl World {
@@ -227,12 +262,20 @@ impl World {
         World {
             ambient: Ambient::default(),
             bodies: Vec::new(),
+            joints: Vec::new(),
+            engines: Vec::new(),
             h,
+            micro: 1,
+            joint_iters: 4,
             steps: 0,
             grab: None,
             next_id: 1,
+            next_joint: 1,
+            next_engine: 1,
             contacts: Vec::new(),
             manifold: ContactManifold::new(),
+            no_collide: Vec::new(),
+            dirty: true,
         }
     }
 
@@ -271,7 +314,149 @@ impl World {
         let id = self.next_id;
         self.next_id += 1;
         self.bodies.push(Body::new_static(id, collider, x, s));
+        self.dirty = true;
         id
+    }
+
+    /// Bolt a static fixture to the bench (a crankcase, a cylinder barrel, a head).
+    pub fn add_fixture(&mut self, shape: PartShape, x: Vector, q: Rotation, surface: Surface, group: u32) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut b = Body::new_static(id, shape.collider(), x, surface);
+        b.q = q.normalize();
+        b.q_prev = b.q;
+        b.fixture = true;
+        b.group = group;
+        b.update_aabb(0.0);
+        self.bodies.push(b);
+        self.dirty = true;
+        id
+    }
+
+    pub fn set_group(&mut self, id: u32, group: u32) {
+        if let Some(b) = self.body_mut(id) {
+            b.group = group;
+            b.asleep = false;
+            b.sleep_timer = 0.0;
+        }
+    }
+
+    fn frame_of(&self, id: u32) -> Option<Frame> {
+        if id == 0 {
+            return Some(Frame::WORLD);
+        }
+        self.body(id).map(|b| Frame { x: b.x, q: b.q })
+    }
+
+    /// Join bodies `a` and `b` (0 = the workshop) at world point `p` with world axis `axis`,
+    /// as they are posed now. Returns the joint id, or 0 if either body is missing.
+    pub fn add_joint(&mut self, kind: JointKind, a: u32, b: u32, p: Vector, axis: Vector) -> u32 {
+        if a == b || axis.length() < 1e-9 {
+            return 0;
+        }
+        let (Some(fa), Some(fb)) = (self.frame_of(a), self.frame_of(b)) else { return 0 };
+        let id = self.next_joint;
+        self.next_joint += 1;
+        self.joints.push(Joint::new(id, kind, a, b, fa, fb, p, axis));
+        self.dirty = true;
+        for i in [a, b] {
+            if let Some(x) = self.body_mut(i) {
+                x.asleep = false;
+                x.sleep_timer = 0.0;
+            }
+        }
+        id
+    }
+
+    pub fn joint(&self, id: u32) -> Option<&Joint> {
+        self.joints.iter().find(|j| j.id == id)
+    }
+
+    pub fn joint_mut(&mut self, id: u32) -> Option<&mut Joint> {
+        self.joints.iter_mut().find(|j| j.id == id)
+    }
+
+    pub fn remove_joint(&mut self, id: u32) -> bool {
+        let n = self.joints.len();
+        self.joints.retain(|j| j.id != id);
+        self.engines.retain(|e| e.crank_joint != id && e.slider_joint != id);
+        if self.engines.is_empty() {
+            self.micro = 1;
+        }
+        self.dirty = true;
+        self.wake_all();
+        n != self.joints.len()
+    }
+
+    /// Wake the bodies on a joint (after a motor or brake change).
+    pub fn wake_joint(&mut self, id: u32) {
+        let Some((a, b)) = self.joint(id).map(|j| (j.a, j.b)) else { return };
+        for i in [a, b] {
+            if let Some(x) = self.body_mut(i) {
+                x.asleep = false;
+                x.sleep_timer = 0.0;
+            }
+        }
+    }
+
+    /// Build a cylinder on an assembled crank train. Returns the engine id, or 0.
+    pub fn add_engine(&mut self, spec: &crate::engine::EngineSpec) -> u32 {
+        self.dirty = true;
+        self.resolve();
+        let id = self.next_engine;
+        match crate::engine::Engine::new(id, spec, &self.bodies, &self.joints, &self.ambient) {
+            Some(e) => {
+                self.next_engine += 1;
+                self.engines.push(e);
+                self.micro = 5;
+                id
+            }
+            None => 0,
+        }
+    }
+
+    pub fn remove_engine(&mut self, id: u32) -> bool {
+        let n = self.engines.len();
+        self.engines.retain(|e| e.id != id);
+        if self.engines.is_empty() {
+            self.micro = 1;
+        }
+        n != self.engines.len()
+    }
+
+    pub fn engine(&self, id: u32) -> Option<&crate::engine::Engine> {
+        self.engines.iter().find(|e| e.id == id)
+    }
+
+    pub fn engine_mut(&mut self, id: u32) -> Option<&mut crate::engine::Engine> {
+        self.engines.iter_mut().find(|e| e.id == id)
+    }
+
+    /// Rebuild body indices on joints and engines, and the no-collision pairs.
+    fn resolve(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let index = |bodies: &[Body], id: u32| if id == 0 { WORLD } else { bodies.iter().position(|b| b.id == id).unwrap_or(WORLD) };
+        for j in &mut self.joints {
+            j.ia = index(&self.bodies, j.a);
+            j.ib = index(&self.bodies, j.b);
+        }
+        for e in &mut self.engines {
+            e.ip = index(&self.bodies, e.piston);
+        }
+        self.no_collide = self.joints.iter().map(|j| (j.a.min(j.b), j.a.max(j.b))).collect();
+        for b in &mut self.bodies {
+            b.jointed = false;
+        }
+        for j in &self.joints {
+            for i in [j.ia, j.ib] {
+                if i != WORLD {
+                    self.bodies[i].jointed = true;
+                }
+            }
+        }
+        self.dirty = false;
     }
 
     pub fn time(&self) -> f64 {
@@ -294,6 +479,7 @@ impl World {
         b.q_prev = b.q;
         b.update_aabb(0.0);
         self.bodies.push(b);
+        self.dirty = true;
         (id, mp)
     }
 
@@ -309,19 +495,31 @@ impl World {
         self.bodies.iter_mut().find(|b| b.id == id)
     }
 
+    /// Remove a part or fixture, with every joint and engine that used it.
     pub fn remove(&mut self, id: u32) -> bool {
         let before = self.bodies.len();
-        self.bodies.retain(|b| b.id != id || b.is_static());
+        self.bodies.retain(|b| b.id != id || (b.is_static() && !b.fixture));
         if self.grab.map(|g| g.body == id).unwrap_or(false) {
             self.grab = None;
         }
+        let gone: Vec<u32> = self.joints.iter().filter(|j| j.a == id || j.b == id).map(|j| j.id).collect();
+        self.joints.retain(|j| j.a != id && j.b != id);
+        self.engines.retain(|e| e.piston != id && !gone.contains(&e.crank_joint));
+        if self.engines.is_empty() {
+            self.micro = 1;
+        }
+        self.dirty = true;
         self.wake_all();
         before != self.bodies.len()
     }
 
     pub fn clear_parts(&mut self) {
-        self.bodies.retain(|b| b.is_static());
+        self.bodies.retain(|b| b.is_static() && !b.fixture);
+        self.joints.clear();
+        self.engines.clear();
+        self.micro = 1;
         self.grab = None;
+        self.dirty = true;
     }
 
     pub fn wake_all(&mut self) {
@@ -366,10 +564,16 @@ impl World {
             .fold((0.0, 0.0), |(k, p), b| (k + b.kinetic_energy(), p + b.mass * gy * b.x.y))
     }
 
-    /// Advance `n` substeps of `h`.
+    /// Advance `n` steps of `h` (each split into `micro` substeps).
     pub fn step(&mut self, n: u32) {
+        self.resolve();
+        let m = self.micro.max(1);
+        let hh = self.h / m as f64;
         for _ in 0..n {
-            self.substep();
+            for _ in 0..m {
+                self.substep(hh);
+            }
+            self.steps += 1;
         }
     }
 
@@ -394,9 +598,28 @@ impl World {
         Some((f, r))
     }
 
-    fn substep(&mut self) {
-        let h = self.h;
+    fn substep(&mut self, h: f64) {
         let gravity = Vector::from_array(self.ambient.gravity);
+
+        // 0. A joint never holds a sleeping body against a moving one: wake it.
+        for j in &self.joints {
+            let sa = j.ia != WORLD && self.bodies[j.ia].asleep;
+            let sb = j.ib != WORLD && self.bodies[j.ib].asleep;
+            let ma = j.ia != WORLD && !self.bodies[j.ia].frozen();
+            let mb = j.ib != WORLD && !self.bodies[j.ib].frozen();
+            if (sa && mb) || (sb && ma) {
+                for i in [j.ia, j.ib] {
+                    if i != WORLD {
+                        self.bodies[i].asleep = false;
+                        self.bodies[i].sleep_timer = 0.0;
+                    }
+                }
+            }
+        }
+        // Engines: gas force on each piston for this substep.
+        for e in &mut self.engines {
+            e.before_substep(&mut self.bodies, &mut self.joints, &self.ambient);
+        }
 
         // 1. Predict.
         for i in 0..self.bodies.len() {
@@ -409,9 +632,11 @@ impl World {
             b.corrected = false;
             if b.frozen() {
                 b.acc = Vector::ZERO;
+                b.f_ext = Vector::ZERO;
                 continue;
             }
-            let mut acc = gravity;
+            let mut acc = gravity + b.f_ext * b.inv_mass;
+            b.f_ext = Vector::ZERO;
             let mut torque = Vector::ZERO;
             if let Some((f, r)) = hand {
                 acc += f * b.inv_mass;
@@ -419,9 +644,9 @@ impl World {
                 let wl = b.q.conjugate() * b.w;
                 torque += r.cross(f) - b.q * (b.inertia * wl) * 6.0;
             }
-            if b.in_contact {
-                // In contact: symplectic Euler, as in the XPBD paper, so the contact
-                // multiplier carries the full normal force that friction depends on.
+            if b.in_contact || b.jointed {
+                // Constrained: symplectic Euler, as in the XPBD paper, so the constraint
+                // multipliers carry the full force (friction depends on it).
                 b.v += acc * h;
                 b.x += b.v * h;
                 b.acc = Vector::ZERO;
@@ -447,7 +672,15 @@ impl World {
         // 2. Collide at the predicted poses.
         self.detect();
 
-        // 3. Position solve: non-penetration and static friction.
+        // 3. Position solve: joints first (several passes), then non-penetration and static friction.
+        for j in &mut self.joints {
+            j.begin_substep();
+        }
+        for _ in 0..self.joint_iters.max(1) {
+            for j in &mut self.joints {
+                j.solve_positions(&mut self.bodies);
+            }
+        }
         for ci in 0..self.contacts.len() {
             let (a, bi) = (self.contacts[ci].a, self.contacts[ci].b);
             let (ba, bb) = two_mut(&mut self.bodies, a, bi);
@@ -553,13 +786,22 @@ impl World {
             }
         }
 
+        // Joints: motors, friction and brakes, then their readouts.
+        for j in &mut self.joints {
+            j.solve_velocities(&mut self.bodies, h);
+        }
+        // Engines: the gas responds to how far each piston actually moved.
+        for e in &mut self.engines {
+            e.after_substep(&self.bodies, &self.joints, &self.ambient, h);
+        }
+
         // 6. Sleep bookkeeping.
         let grabbed = self.grab.map(|g| g.body);
         for b in &mut self.bodies {
             if b.frozen() {
                 continue;
             }
-            if b.v.length() < 0.004 && b.w.length() < 0.04 && b.in_contact && grabbed != Some(b.id) {
+            if b.v.length() < 0.004 && b.w.length() < 0.04 && (b.in_contact || b.jointed) && grabbed != Some(b.id) {
                 b.sleep_timer += h;
                 if b.sleep_timer > 0.6 {
                     b.asleep = true;
@@ -570,12 +812,11 @@ impl World {
                 b.sleep_timer = 0.0;
             }
         }
-        self.steps += 1;
     }
 
     fn detect(&mut self) {
         self.contacts.clear();
-        let h = self.h;
+        let h = self.h / self.micro.max(1) as f64;
         for b in &mut self.bodies {
             b.in_contact = false;
             if !b.frozen() {
@@ -600,9 +841,18 @@ impl World {
                 if bi.is_static() && bj.is_static() {
                     continue;
                 }
+                if bi.group != 0 && bi.group == bj.group {
+                    continue;
+                }
                 let ov = bi.aabb_min.cmple(bj.aabb_max).all() && bj.aabb_min.cmple(bi.aabb_max).all();
                 if !ov {
                     continue;
+                }
+                if !self.no_collide.is_empty() {
+                    let key = (bi.id.min(bj.id), bi.id.max(bj.id));
+                    if self.no_collide.contains(&key) {
+                        continue;
+                    }
                 }
                 let p1 = bi.pose();
                 let p2 = bj.pose();
@@ -683,7 +933,7 @@ fn exp_rotation(v: Vector) -> Rotation {
 }
 
 /// Rotation vector (axis × angle) of a rotation, taking the short way round.
-fn log_rotation(q: Rotation) -> Vector {
+pub(crate) fn log_rotation(q: Rotation) -> Vector {
     let q = if q.w < 0.0 { -q } else { q };
     let s = Vector::new(q.x, q.y, q.z);
     let sl = s.length();

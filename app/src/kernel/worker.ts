@@ -4,7 +4,7 @@
 // CPU falls behind, simulated time simply runs slower and the reported speed drops.
 
 import { WASM_BASE64 } from './wasm-bytes';
-import { SUBSTEP, type ToWorker, type FromWorker, type Bench } from './protocol';
+import { OUT_CALLS, SUBSTEP, type ToWorker, type FromWorker, type Bench } from './protocol';
 
 interface Kernel {
   memory: WebAssembly.Memory;
@@ -23,6 +23,9 @@ interface Kernel {
   fo_release(): void;
   fo_snapshot(): number;
   fo_snapshot_len(): number;
+  fo_out_len(): number;
+  fo_asm_state(): number;
+  [name: string]: unknown;
 }
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
@@ -40,6 +43,7 @@ let wallWindow = 0;
 let speed = 1;
 let stepsPerSec = 0;
 const MAX_TICK_STEPS = 120; // keep each tick short so the worker stays responsive
+let traceAt = 0;
 
 function f64(ptr: number, n: number) {
   return new Float64Array(k.memory.buffer, ptr, n);
@@ -47,17 +51,28 @@ function f64(ptr: number, n: number) {
 
 function massOf(kind: number, p: number[], density: number): number[] | null {
   const ptr = k.fo_mass(kind, p[0], p[1], p[2], density);
-  return ptr ? Array.from(f64(ptr, 5)) : null;
+  return ptr ? Array.from(f64(ptr, 8)) : null;
+}
+
+function out(ptr: number): number[] {
+  return Array.from(f64(ptr, k.fo_out_len()));
 }
 
 function snapshot() {
+  const asm = out(k.fo_asm_state());
+  let trace: number[] | undefined;
+  const now = performance.now();
+  if (now - traceAt > 250) {
+    traceAt = now;
+    trace = out((k.fo_asm_trace as () => number)());
+  }
   const ptr = k.fo_snapshot();
   const len = k.fo_snapshot_len();
   const src = f64(ptr, len);
   let buf = spare.pop();
   if (!buf || buf.byteLength < len * 8) buf = new ArrayBuffer(Math.max(len * 8, 4096));
   new Float64Array(buf, 0, len).set(src);
-  post({ t: 'snap', buf, len, speed, stepsPerSec }, [buf]);
+  post({ t: 'snap', buf, len, speed, stepsPerSec, asm, trace }, [buf]);
 }
 
 function tick() {
@@ -131,6 +146,12 @@ ctx.onmessage = (ev: MessageEvent<ToWorker>) => {
     case 'step':
       k.fo_step(m.substeps);
       break;
+    case 'call': {
+      const f = k[m.name] as (...a: number[]) => number;
+      const r = f(...m.args);
+      post({ t: 'ret', req: m.req, value: OUT_CALLS.includes(m.name) ? out(r) : r });
+      break;
+    }
     case 'recycle':
       spare.push(m.buf);
       break;

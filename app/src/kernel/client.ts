@@ -1,7 +1,7 @@
 // Main-thread handle on the simulation worker.
 
 import KernelWorker from './worker?worker&inline';
-import { SNAP_HEADER, SNAP_STRIDE, type Bench, type FromWorker, type Pose, type ToWorker } from './protocol';
+import { SNAP_HEADER, SNAP_STRIDE, type Bench, type FromWorker, type KernelCall, type Pose, type ToWorker } from './protocol';
 
 export interface BodyState {
   id: number;
@@ -21,9 +21,11 @@ export interface Snapshot {
   speed: number;
   stepsPerSec: number;
   bodies: Map<number, BodyState>;
+  /** The engine on the bench: fitted parts and live readings (see engine/state.ts). */
+  asm: number[];
 }
 
-/** [volume m³, mass kg, Ixx, Iyy, Izz kg·m²] */
+/** [volume m³, mass kg, Ixx, Iyy, Izz kg·m², centre of mass x, y, z in the design frame] */
 export type MassProps = number[];
 
 type Pending = (m: FromWorker) => void;
@@ -32,7 +34,9 @@ export class KernelClient {
   readonly worker: Worker;
   bench: Bench | null = null;
   wasmBytes = 0;
-  snap: Snapshot = { time: 0, kinetic: 0, potential: 0, speed: 1, stepsPerSec: 0, bodies: new Map() };
+  snap: Snapshot = { time: 0, kinetic: 0, potential: 0, speed: 1, stepsPerSec: 0, bodies: new Map(), asm: [] };
+  /** The engine's last full cycle: pressure (Pa) then volume (m³), 720 each; empty when there is no engine. */
+  trace: number[] = [];
   private req = 1;
   private pending = new Map<number, Pending>();
   private readyWaiters: ((b: Bench) => void)[] = [];
@@ -78,11 +82,13 @@ export class KernelClient {
             mass: d[o + 15],
           });
         }
-        this.snap = { time: d[1], kinetic: d[2], potential: d[3], speed: m.speed, stepsPerSec: m.stepsPerSec, bodies };
+        this.snap = { time: d[1], kinetic: d[2], potential: d[3], speed: m.speed, stepsPerSec: m.stepsPerSec, bodies, asm: m.asm };
+        if (m.trace) this.trace = m.trace;
         this.send({ t: 'recycle', buf: m.buf }, [m.buf]);
         break;
       }
       case 'added':
+      case 'ret':
       case 'mass': {
         const f = this.pending.get(m.req);
         this.pending.delete(m.req);
@@ -109,6 +115,19 @@ export class KernelClient {
       this.pending.set(req, (m) => m.t === 'mass' && res(m.mass));
       this.send({ t: 'mass', req, kind, params, density });
     });
+  }
+
+  /** Call a kernel function in the worker and get its result. */
+  call(name: KernelCall, ...args: number[]): Promise<number | number[]> {
+    const req = this.req++;
+    return new Promise((res) => {
+      this.pending.set(req, (m) => m.t === 'ret' && res(m.value));
+      this.send({ t: 'call', req, name, args });
+    });
+  }
+  async list(name: KernelCall, ...args: number[]): Promise<number[]> {
+    const v = await this.call(name, ...args);
+    return Array.isArray(v) ? v : [];
   }
 
   remove(ids: number[]) { this.send({ t: 'remove', ids }); }
