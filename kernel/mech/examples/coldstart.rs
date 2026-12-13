@@ -1,17 +1,16 @@
 //! Cold start of the assembled bench engine: with and without the choke.
 //! `cargo run --release -p fo-mech --example coldstart`
-use fo_mech::assembly::{Assembly, ALL};
-use fo_mech::rig::RigSpec;
-use fo_mech::{Vector, World};
+use fo_mech::assembly::Assembly;
+use fo_mech::{Design, Vector, World};
 use std::f64::consts::PI;
 
 fn main() {
     for choke in [true, false] {
         println!("--- choke {choke}");
         let mut w = World::empty(1.0 / 2000.0);
-        let mut a = Assembly::new(RigSpec::bench_single(Vector::ZERO), Vector::new(0.0, 1.0, 0.0));
-        for s in ALL {
-            a.install(&mut w, s);
+        let mut a = Assembly::new(Design::stock(), Vector::new(0.0, 1.0, 0.0));
+        for p in a.parts() {
+            a.install(&mut w, p);
         }
         a.settings.choke = choke;
         a.settings.throttle = 0.3;
@@ -33,7 +32,7 @@ fn main() {
                 a.refresh(&mut w);
             }
             w.step(1000);
-            let e = w.engine(a.engine).unwrap();
+            let e = w.engine(a.engine[0]).unwrap();
             let g = &e.gas;
             let rpm = w.joint(a.main).unwrap().rate * 30.0 / PI;
             let l = g.last;

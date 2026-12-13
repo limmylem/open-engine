@@ -70,7 +70,7 @@ for (let slot = 0; slot < 12; slot++) {
   if (!ok) fail(`could not fit engine part ${slot}`);
   await page.waitForTimeout(150);
 }
-const built = await page.evaluate(() => window.__oe.engine.engineState().fitted.every(Boolean));
+const built = await page.evaluate(() => { const e = window.__oe.engine; const st = e.engineState(); return e.engineInfo().codes.every((c) => st.fitted[c]); });
 console.log('engine built:', built);
 if (!built) fail('the engine is not complete after fitting every part');
 await page.evaluate(() => { const e = window.__oe.engine; e.setControl(e.CONTROL.choke, 1); e.setControl(e.CONTROL.throttle, 0.15); e.setControl(e.CONTROL.starter, 1); });
@@ -83,6 +83,59 @@ if (!(run.rpm > 1000 && run.fired)) fail('the engine did not start and run on it
 await page.evaluate(() => window.__oe.view.lookAtEngine());
 await page.waitForTimeout(1200);
 await page.screenshot({ path: `${SHOTS}/engine.png` });
+
+// Design a V-twin: the stand takes the old engine apart and lays out the new kit; build it
+// from that kit and run it. Both cylinders must fire.
+const twin = await page.evaluate(async () => {
+  const e = window.__oe.engine;
+  e.setControl(e.CONTROL.choke, 0);
+  // Two redesigns at once (a double click on Build) must still leave one kit, drawn for the
+  // design that won.
+  const d = { layout: 3, vee: 90, bore: 0.068, stroke: 0.054, rod: 0.084, cr: 8.5, ivo: 10, ivc: 40, evo: 40, evc: 10, flywheel: 0.18 };
+  const [, why] = await Promise.all([e.setDesign({ ...d, layout: 4 }), e.setDesign(d)]);
+  const info = e.engineInfo();
+  const kit = window.__oe.store.getState().parts.filter((p) => p.spec.kit != null).map((p) => p.spec.kit);
+  const once = info.codes.every((c) => kit.filter((k) => k === c).length === 1);
+  return { why, cylinders: info.cylinders, codes: info.codes.length, kit: kit.length, once };
+});
+console.log(`V-twin designed: ${twin.why ?? 'ok'}, ${twin.cylinders} cylinders, ${twin.kit} of ${twin.codes} kit parts on the bench, one of each: ${twin.once}`);
+if (twin.why || twin.cylinders !== 2 || twin.kit !== twin.codes || !twin.once) fail('the designer did not lay out one V-twin kit');
+await page.waitForTimeout(1500);
+await page.screenshot({ path: `${SHOTS}/twin-kit.png` });
+const fittedTwin = await page.evaluate(async () => {
+  const oe = window.__oe;
+  for (const c of oe.engine.engineInfo().codes) {
+    const rec = oe.store.getState().parts.find((p) => p.spec.kit === c);
+    if (!rec || !(await oe.engine.fitPart(rec.uid))) return c;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return -1;
+});
+if (fittedTwin >= 0) fail(`could not fit twin part ${fittedTwin}`);
+// Each barrel is drawn along its own bore, 45° either side of upright.
+const tilt = await page.evaluate(() => {
+  const out = [];
+  window.__oe.view.scene.updateMatrixWorld(true);
+  window.__oe.view.scene.traverse((o) => {
+    if (!o.isMesh || o.geometry.type !== 'LatheGeometry') return;
+    let p = o;
+    while (p && p.userData?.slot == null) p = p.parent;
+    if (p && p.userData.slot % 12 === 4) out.push(Math.acos(Math.min(1, o.matrixWorld.elements[5] / Math.hypot(o.matrixWorld.elements[4], o.matrixWorld.elements[5], o.matrixWorld.elements[6]))) * 180 / Math.PI);
+  });
+  return out;
+});
+console.log(`V-twin barrels drawn at ${tilt.map((a) => a.toFixed(0) + '°').join(', ')} from upright`);
+if (tilt.length !== 2 || tilt.some((a) => Math.abs(a - 45) > 1)) fail('the V-twin\'s barrels are not drawn on their bores');
+await page.evaluate(() => { const e = window.__oe.engine; e.setControl(e.CONTROL.choke, 1); e.setControl(e.CONTROL.throttle, 0.15); e.setControl(e.CONTROL.starter, 1); });
+await page.waitForTimeout(1500);
+await page.evaluate(() => { const e = window.__oe.engine; e.setControl(e.CONTROL.starter, 0); });
+await page.waitForTimeout(2500);
+const runTwin = await page.evaluate(() => { const s = window.__oe.engine.engineState(); return { rpm: s.rpm, fired: s.cyl.map((g) => !!g?.last.fired) }; });
+console.log(`V-twin after cranking: ${runTwin.rpm.toFixed(0)} rpm, cylinders fired: ${runTwin.fired.join(', ')}`);
+if (!(runTwin.rpm > 1000 && runTwin.fired.every(Boolean))) fail('the V-twin did not start and run on both cylinders');
+await page.evaluate(() => window.__oe.view.lookAtEngine());
+await page.waitForTimeout(1200);
+await page.screenshot({ path: `${SHOTS}/twin.png` });
 
 // Undo the dropped ball, then check the inspector shows a selected part.
 await page.keyboard.press('Escape');

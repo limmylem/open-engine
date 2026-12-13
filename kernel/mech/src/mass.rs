@@ -33,6 +33,11 @@ pub enum PartShape {
     /// `lp` crank-pin length between the webs. Counterweights balance the throw,
     /// so the centre of mass lies on the axis.
     Crank { throw: f64, rj: f64, lp: f64 },
+    /// Two-throw crankshaft for a twin: two single-throw units centred at z = ∓spacing/2
+    /// (the first at −spacing/2), joined by a centre main journal. The first pin is at
+    /// (0, throw, −spacing/2); the second at (0, ±throw, +spacing/2): `opposed` puts it on
+    /// the far side (a 180° crank), otherwise both pins line up (a 360° crank).
+    Crank2 { throw: f64, rj: f64, lp: f64, spacing: f64, opposed: bool },
     /// Connecting rod. Design frame: big-end centre at the origin, small-end
     /// centre at (0, len, 0), both eyes with their bores along Z. `rp` is the
     /// big-end bore radius (the crank-pin radius), `w` the rod's width along Z.
@@ -176,6 +181,10 @@ impl PartShape {
             PartShape::Ball { r } => ok(r),
             PartShape::Hex { af, h } => ok(af) && ok(h),
             PartShape::Crank { throw, rj, lp } => ok(throw) && ok(rj) && ok(lp) && throw > 1.2 * rj && throw < 0.5,
+            PartShape::Crank2 { throw, rj, lp, spacing, .. } => {
+                let d = crank_dims(throw, rj, lp);
+                ok(throw) && ok(rj) && ok(lp) && throw > 1.2 * rj && throw < 0.5 && spacing > lp + 2.0 * d.web_t + 0.001 && spacing < 1.0
+            }
             PartShape::Rod { len, rp, w } => {
                 let d = rod_dims(rp, w);
                 ok(len) && ok(rp) && ok(w) && len > d.big_ro + d.small_ro + 0.002
@@ -200,6 +209,27 @@ impl PartShape {
                     let zj = s * (0.5 * lp + d.web_t + 0.5 * d.jl);
                     v.push(Piece { shape: PartShape::Cylinder { r: rj, h: d.jl }, axis: Axis::Z, at: [0.0, 0.0, zj] });
                 }
+                v
+            }
+            PartShape::Crank2 { throw, rj, lp, spacing, opposed } => {
+                let d = crank_dims(throw, rj, lp);
+                let mut v = Vec::new();
+                for (k, zc) in [-0.5 * spacing, 0.5 * spacing].into_iter().enumerate() {
+                    // Pin, webs and counterweights of one throw, flipped for the far side of a 180° crank.
+                    let up = if k == 1 && opposed { -1.0 } else { 1.0 };
+                    v.push(Piece { shape: PartShape::Cylinder { r: d.rp, h: lp }, axis: Axis::Z, at: [0.0, up * throw, zc] });
+                    for s in [-1.0, 1.0] {
+                        let zw = zc + s * (0.5 * lp + 0.5 * d.web_t);
+                        v.push(Piece { shape: PartShape::Block { x: d.web_w, y: d.web_top, z: d.web_t }, axis: Axis::Y, at: [0.0, up * 0.5 * d.web_top, zw] });
+                        v.push(Piece { shape: PartShape::Block { x: d.cw_w, y: d.cw_r, z: d.web_t }, axis: Axis::Y, at: [0.0, -up * 0.5 * d.cw_r, zw] });
+                    }
+                }
+                // Outer journals, and the centre main journal between the throws.
+                let inner = 0.5 * spacing - 0.5 * lp - d.web_t;
+                for s in [-1.0, 1.0] {
+                    v.push(Piece { shape: PartShape::Cylinder { r: rj, h: d.jl }, axis: Axis::Z, at: [0.0, 0.0, s * (0.5 * spacing + 0.5 * lp + d.web_t + 0.5 * d.jl)] });
+                }
+                v.push(Piece { shape: PartShape::Cylinder { r: rj, h: 2.0 * inner }, axis: Axis::Z, at: [0.0, 0.0, 0.0] });
                 v
             }
             PartShape::Rod { len, rp, w } => {
@@ -234,6 +264,8 @@ impl PartShape {
             PartShape::Ball { r } => (3, r, 0.0, 0.0),
             PartShape::Hex { af, h } => (4, af, h, 0.0),
             PartShape::Crank { throw, rj, lp } => (5, throw, rj, lp),
+            // Not decodable from three parameters: twin cranks are only made by the engine kit.
+            PartShape::Crank2 { throw, rj, lp, .. } => (8, throw, rj, lp),
             PartShape::Rod { len, rp, w } => (6, len, rp, w),
             PartShape::Piston { d, ch, rw } => (7, d, ch, rw),
         }
@@ -257,7 +289,7 @@ impl PartShape {
 
     /// True for multi-piece engine parts.
     pub fn is_composite(&self) -> bool {
-        matches!(self, PartShape::Crank { .. } | PartShape::Rod { .. } | PartShape::Piston { .. })
+        matches!(self, PartShape::Crank { .. } | PartShape::Crank2 { .. } | PartShape::Rod { .. } | PartShape::Piston { .. })
     }
 
     /// Exact closed-form mass properties for a uniform density (kg/m³).
@@ -299,7 +331,7 @@ impl PartShape {
                 let t = m * (5.0 * a * a / 24.0 + h * h / 12.0);
                 (v, t, m * 5.0 * a * a / 12.0, t)
             }
-            PartShape::Crank { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => unreachable!(),
+            PartShape::Crank { .. } | PartShape::Crank2 { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => unreachable!(),
         };
         MassProps { volume, mass: density * volume, com: [0.0; 3], inertia: [ixx, iyy, izz, 0.0, 0.0, 0.0] }
     }
@@ -319,7 +351,7 @@ impl PartShape {
                     .collect();
                 SharedShape::convex_hull(&pts).expect("hex hull")
             }
-            PartShape::Crank { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => {
+            PartShape::Crank { .. } | PartShape::Crank2 { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => {
                 // A loose engine part collides as its convex hull, centred on its centre of mass.
                 let c = self.mass_props(1000.0).com;
                 let (v, _) = self.mesh(24);
@@ -348,7 +380,7 @@ impl PartShape {
             }
             PartShape::Tube { ro, ri, h } => tube_mesh(ro, ri, h, segments),
             PartShape::Ball { r } => sphere_mesh(r, segments),
-            PartShape::Crank { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => {
+            PartShape::Crank { .. } | PartShape::Crank2 { .. } | PartShape::Rod { .. } | PartShape::Piston { .. } => {
                 // The pieces do not overlap, so their meshes together enclose the part exactly.
                 let mut v = Vec::new();
                 let mut t = Vec::new();

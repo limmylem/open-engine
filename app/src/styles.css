@@ -165,7 +165,7 @@ aside { background: var(--panel); overflow-y: auto; min-height: 0; }
 
 /* Engine panel */
 .engine .chip.st-running { background: #2f8f5b; color: #fff; }
-.engine .chip.st-cranking { background: #d9a400; color: #1b1406; }
+.engine .chip.st-cranking, .engine .chip.st-limiter { background: #d9a400; color: #1b1406; }
 .engine .chip.st-nofuel { background: var(--accent); color: #fff; }
 .build { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 14px; margin: 4px 0 10px; }
 .build .bar { flex-basis: 100%; }
@@ -271,3 +271,34 @@ aside { background: var(--panel); overflow-y: auto; min-height: 0; }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; }
 }
+
+/* Sprint 3: governor, cylinders side by side, the designer */
+.gov { display: flex; align-items: center; gap: 10px; margin: 10px 0 2px; }
+.gov button { flex: none; }
+.gov span { line-height: 1.3; }
+.sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: baseline; }
+.sw.c0 { background: #c4361f; }
+.sw.c1 { background: #2f72c4; }
+table.cyls { width: 100%; border-collapse: collapse; margin: 14px 0 4px; font-size: 14px; font-variant-numeric: tabular-nums; }
+table.cyls th, table.cyls td { text-align: left; padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); font-weight: 500; }
+table.cyls thead th { font-weight: 600; white-space: nowrap; }
+table.cyls tbody th { color: var(--muted); font-weight: 400; }
+.pv-key { display: flex; gap: 14px; font-size: 13px; color: var(--muted); margin-top: 4px; }
+.design select { width: 100%; }
+.field-label { display: block; font-size: 14px; color: var(--muted); margin: 6px 0 4px; }
+fieldset.layouts { border: 0; padding: 0; margin: 14px 0 6px; display: grid; gap: 4px; }
+fieldset.layouts legend { font: 600 17px var(--head); padding: 0; margin-bottom: 6px; }
+fieldset.layouts label { display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; background: var(--field); }
+fieldset.layouts label.on { border-color: var(--ink); box-shadow: inset 0 0 0 1px var(--ink); }
+fieldset.layouts input { min-height: 0; margin: 3px 0 0; accent-color: var(--accent); flex: none; }
+fieldset.layouts span { display: grid; gap: 1px; line-height: 1.3; }
+fieldset.layouts small { color: var(--muted); font-size: 13px; }
+.field { display: grid; grid-template-columns: 1fr 108px; gap: 2px 10px; align-items: center; margin: 8px 0; }
+.field label { font-size: 14px; color: var(--muted); grid-column: 1 / -1; }
+.field input[type='range'] { min-height: 32px; padding: 0; border: 0; background: transparent; accent-color: var(--accent); }
+.field .unit-input span { width: 30px; font-size: 14px; }
+.field.compact { grid-template-columns: 1fr; }
+.cam-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 12px; }
+.design .facts { margin-bottom: 8px; }
+.design button.wide { margin-top: 8px; }
+.tut .stock { font-size: 14px; padding: 8px 10px; border-radius: 8px; background: var(--hover); margin: 0 0 10px; display: grid; gap: 6px; justify-items: start; }

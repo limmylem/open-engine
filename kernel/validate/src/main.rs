@@ -6,6 +6,7 @@
 //!
 //!     cargo run --release -p fo-validate
 
+mod designs;
 mod mechanisms;
 
 use fo_mech::{bench, mesh_mass_props, PartShape, Rotation, Surface, Vector, World};
@@ -23,12 +24,12 @@ struct Scenario {
     tolerance: Value,
 }
 
-struct Outcome {
-    pass: bool,
-    detail: String,
+pub(crate) struct Outcome {
+    pub(crate) pass: bool,
+    pub(crate) detail: String,
 }
 
-fn num(v: &Value, k: &str) -> f64 {
+pub(crate) fn num(v: &Value, k: &str) -> f64 {
     v.get(k).and_then(Value::as_f64).unwrap_or_else(|| panic!("missing number `{k}`"))
 }
 
@@ -215,6 +216,9 @@ fn main() {
             "motored_adiabatic" => mechanisms::motored_adiabatic(&s.params, &s.tolerance),
             "otto_cycle" => mechanisms::otto_cycle(&s.params, &s.tolerance),
             "fired_engine" => mechanisms::fired_engine(&s.params, &s.tolerance),
+            "twin_firing" => designs::twin_firing(&s.params, &s.tolerance),
+            "governor_droop" => designs::governor_droop(&s.params, &s.tolerance),
+            "scaled_single" => designs::scaled_single(&s.params, &s.tolerance),
             k => Outcome { pass: false, detail: format!("unknown kind `{k}`") },
         };
         if !o.pass {

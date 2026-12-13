@@ -17,6 +17,17 @@ const SKIN_CONDUCTANCE: f64 = 60.0;
 /// Share of the petrol that evaporates on stone-cold metal, and the port temperature (K) at which it all does.
 const COLD_VAPOUR: f64 = 0.45;
 const WARM_PORT: f64 = 340.0;
+/// Governor: the speed band from wide open to shut, as a share of the governed speed
+/// (small engines' governors droop 5–10 %); the flyweights' response time, s, which also
+/// averages out the single's speed ripple within a cycle; the dashpot, s of lead on the
+/// speed's rate of change, which keeps the governor from hunting; the linkage and plate's
+/// lag, s; and the plate's stop at idle (it never shuts completely, so the engine can't
+/// stall itself).
+pub const GOV_DROOP: f64 = 0.08;
+pub const GOV_SENSE: f64 = 0.03;
+pub const GOV_DASHPOT: f64 = 0.1;
+pub const GOV_LAG: f64 = 0.04;
+pub const GOV_IDLE_PLATE: f64 = 0.03;
 /// The share of the fuel that can burn which does (Heywood §7.6: crevices and wall quench).
 const COMBUSTION_COMPLETENESS: f64 = 0.95;
 /// Discharge coefficients of a poppet valve's curtain and of a throttle body.
@@ -99,6 +110,10 @@ pub struct Settings {
     /// Air-standard mode for validation: constant properties, no heat loss, a fixed burn time.
     pub ideal: bool,
     pub ideal_burn: f64,
+    /// Governed speed, rad/s, or 0 for no governor. With a governor the throttle lever no
+    /// longer opens the plate directly: it sets this speed, and flyweights on the camshaft
+    /// close the plate as the engine reaches it (see `GOV_DROOP`, `GOV_LAG`).
+    pub governor: f64,
 }
 
 impl Default for Settings {
@@ -116,6 +131,7 @@ impl Default for Settings {
             muffler: true,
             ideal: false,
             ideal_burn: 1e-3,
+            governor: 0.0,
         }
     }
 }
@@ -177,6 +193,10 @@ pub struct CylinderGas {
     pub xb: f64,
     /// Fuel drawn from the tank, kg/s (smoothed).
     pub fuel_rate: f64,
+    /// Where the throttle plate actually is, 0–1: the lever's setting, or the governor's.
+    pub plate: f64,
+    /// The speed the governor's flyweights feel, rad/s: the crank's, averaged over their inertia.
+    pub sensed: f64,
     /// Temperature of the walls' gas-side skin, K: heated by the gas, it warms within seconds.
     pub wall: f64,
     /// Temperature of the cylinder and head castings, K: fed by the skin, cooled by the fins,
@@ -218,6 +238,8 @@ impl CylinderGas {
             lift_ex: 0.0,
             xb: 0.0,
             fuel_rate: 0.0,
+            plate: s.throttle,
+            sensed: 0.0,
             wall: s.wall_t,
             wall_bulk: s.wall_t,
             cycle: CycleStats::default(),
@@ -262,6 +284,7 @@ impl CylinderGas {
     #[allow(clippy::too_many_arguments)]
     pub fn advance(&mut self, dt: f64, v0: f64, v1: f64, phi0: f64, phi1: f64, omega: f64, amb_p: f64, amb_t: f64) {
         self.v = v0;
+        self.govern(dt, omega);
         let dphi = phi1 - phi0;
         let n = ((dphi.abs() / 0.5).ceil() as usize).clamp(2, 64);
         let ds = dt / n as f64;
@@ -462,6 +485,23 @@ impl CylinderGas {
         (COLD_VAPOUR + (1.0 - COLD_VAPOUR) * (self.wall - 293.0) / (WARM_PORT - 293.0)).clamp(COLD_VAPOUR, 1.0)
     }
 
+    /// Move the throttle plate: straight to the lever, or, with a governor, toward the opening
+    /// the flyweights call for. A proportional governor: wide open below the governed speed
+    /// less the droop, shut at the governed speed, and lagging behind the speed by the time
+    /// the flyweights and linkage take to move, with a dashpot that damps its hunting.
+    fn govern(&mut self, dt: f64, omega: f64) {
+        if self.s.governor <= 0.0 {
+            self.plate = self.s.throttle;
+            self.sensed = omega.abs();
+            return;
+        }
+        let rate = (omega.abs() - self.sensed) / GOV_SENSE;
+        self.sensed += (omega.abs() - self.sensed) * (dt / GOV_SENSE).min(1.0);
+        let want = ((self.s.governor - self.sensed - GOV_DASHPOT * rate) / (GOV_DROOP * self.s.governor))
+            .clamp(GOV_IDLE_PLATE, 1.0);
+        self.plate += (want - self.plate) * (dt / GOV_LAG).min(1.0);
+    }
+
     /// Throttle, intake valve and exhaust valve flows over one gas step.
     fn flows(&mut self, ds: f64, amb_p: f64, amb_t: f64) {
         let g = self.model;
@@ -469,7 +509,7 @@ impl CylinderGas {
         // 1. Ambient ↔ manifold through the throttle (and the carburettor's fuel jet).
         let a_full = 0.25 * PI * self.geo.throttle_d * self.geo.throttle_d;
         let a_th = if self.s.carb {
-            CD_THROTTLE * a_full * (0.012 + 0.988 * self.s.throttle.clamp(0.0, 1.0).powi(2))
+            CD_THROTTLE * a_full * (0.012 + 0.988 * self.plate.clamp(0.0, 1.0).powi(2))
         } else {
             // No carburettor: the intake port is open to the room.
             4.0 * a_full
@@ -553,3 +593,4 @@ impl CylinderGas {
         *u += m * h;
     }
 }
+

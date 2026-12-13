@@ -3,14 +3,11 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { KernelClient } from '../kernel/client';
 import type { Bench } from '../kernel/protocol';
-import { decodeState, SLOT, type EngineInfo } from '../engine/kit';
+import { decodeState, kindOf, MOVING, SLOT, partCode, type EngineInfo } from '../engine/kit';
 import type { PartSpec, Units } from '../parts/catalog';
 import { CadCamera, type CamState } from './camera';
-import { CUTAWAY_SLOTS, standMark } from './engine';
+import { CUTAWAY_KINDS, cutZ, standMark } from './engine';
 import { disposeObject, materialsOf, partMesh } from './parts';
-
-/** Engine parts that move once fitted: they turn about (or slide across) the crank axis. */
-const MOVING_SLOTS: number[] = [SLOT.crankshaft, SLOT.flywheel, SLOT.rod, SLOT.piston];
 import { buildGrid, buildWorkshop } from './workshop';
 
 /** Where a held part would go if let go now. */
@@ -47,13 +44,15 @@ interface Pending {
 /** Looking over the engine stand and the kit laid out in front of it. */
 export const DEFAULT_CAM: CamState = { target: [0.02, 0.95, 0.1], r: 1.3, theta: 0.32, phi: 0.66 };
 
-/** The kit view for a viewport of this shape: on narrow screens, swing round to face the kit
- *  square on and step back until its whole width fits. */
-function kitView(aspect: number, fovDeg: number): CamState {
-  if (aspect >= 1.2) return structuredClone(DEFAULT_CAM);
-  const halfW = 0.42 / (Math.tan(THREE.MathUtils.degToRad(fovDeg / 2)) * aspect);
+/** The kit view for a viewport of this shape and a kit this wide (half its width, m): on
+ *  narrow screens, swing round to face the kit square on and step back until its whole width
+ *  fits. */
+function kitView(aspect: number, fovDeg: number, span = 0.42): CamState {
+  const wider = Math.max(1, span / 0.42);
+  if (aspect >= 1.2) return { ...structuredClone(DEFAULT_CAM), r: DEFAULT_CAM.r * wider };
+  const halfW = span / (Math.tan(THREE.MathUtils.degToRad(fovDeg / 2)) * aspect);
   const turn = THREE.MathUtils.clamp((aspect - 0.5) / 0.6, 0, 1);
-  return { target: [0.02 * turn, 0.95, 0.12], r: Math.max(DEFAULT_CAM.r, halfW), theta: DEFAULT_CAM.theta * turn, phi: DEFAULT_CAM.phi + 0.12 * (1 - turn) };
+  return { target: [0.02 * turn, 0.95, 0.12], r: Math.max(DEFAULT_CAM.r * wider, halfW), theta: DEFAULT_CAM.theta * turn, phi: DEFAULT_CAM.phi + 0.12 * (1 - turn) };
 }
 
 export class Bench3D {
@@ -90,9 +89,13 @@ export class Bench3D {
   private ghost: { uid: number; obj: THREE.Object3D } | null = null;
   private snapping = false;
   private ghostMat = new THREE.MeshBasicMaterial({ color: '#4fd18b', transparent: true, opacity: 0.35, depthWrite: false });
-  private cutPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
+  /** The cutaway's planes by part code (each casting is cut down its own cylinder's middle). */
+  private cutPlanes = new Map<number, THREE.Plane>();
   private cut = true;
   private engineInfo: EngineInfo | null = null;
+  private stand: THREE.Group | null = null;
+  /** Half the width of the kit laid out on the bench, for framing it. */
+  private kitSpan = 0.42;
 
   constructor(host: HTMLElement, kernel: KernelClient, bench: Bench, cb: ViewCallbacks, cam?: CamState) {
     this.host = host;
@@ -146,7 +149,7 @@ export class Bench3D {
     this.resize();
     if (!cam) {
       // A first visit: frame the kit for this screen, without a fly-in.
-      this.cad.set(kitView(this.camera.aspect, this.camera.fov));
+      this.cad.set(kitView(this.camera.aspect, this.camera.fov, this.kitSpan));
       this.cad.cur = structuredClone(this.cad.goal);
     }
     this.raf = requestAnimationFrame(this.frame);
@@ -184,25 +187,41 @@ export class Bench3D {
     v.fixed = fixed;
     this.byKid.set(kid, v);
     if (this.grab?.view === v) this.endGrab();
-    const cut = fitted && v.spec.kit != null && CUTAWAY_SLOTS.includes(v.spec.kit) && this.cut;
-    materialsOf(v.mesh).forEach((m) => (m.clippingPlanes = cut ? [this.cutPlane] : []));
+    const plane = v.spec.kit != null ? this.cutPlanes.get(v.spec.kit) : undefined;
+    const cut = fitted && !!plane && this.cut;
+    materialsOf(v.mesh).forEach((m) => (m.clippingPlanes = cut && plane ? [plane] : []));
   }
 
   /** Slice the engine's castings open down the middle, to see the crank train inside. */
   setCutaway(on: boolean) {
     this.cut = on;
     for (const v of this.views.values()) {
-      if (v.spec.kit == null || !CUTAWAY_SLOTS.includes(v.spec.kit)) continue;
-      const fitted = !!this.engineInfo && decodeState(this.kernel.snap.asm)?.bodies[v.spec.kit] === v.kid;
-      materialsOf(v.mesh).forEach((m) => (m.clippingPlanes = on && fitted ? [this.cutPlane] : []));
+      const plane = v.spec.kit != null ? this.cutPlanes.get(v.spec.kit) : undefined;
+      if (!plane) continue;
+      const fitted = !!this.engineInfo && decodeState(this.kernel.snap.asm)?.bodies[v.spec.kit!] === v.kid;
+      materialsOf(v.mesh).forEach((m) => (m.clippingPlanes = on && fitted ? [plane] : []));
     }
   }
 
-  /** Mark the engine stand on the bench. */
+  /** Take on the engine stand's design: mark where it stands on the bench, and where its
+   *  castings are cut open. */
   setEngine(info: EngineInfo) {
     this.engineInfo = info;
-    this.cutPlane.constant = info.center[2];
-    this.scene.add(standMark(info, this.bench.topY));
+    this.cutPlanes.clear();
+    for (const code of info.codes) {
+      if (CUTAWAY_KINDS.includes(kindOf(code))) this.cutPlanes.set(code, new THREE.Plane(new THREE.Vector3(0, 0, -1), info.center[2] + cutZ(code, info)));
+    }
+    if (this.stand) {
+      this.scene.remove(this.stand);
+      disposeObject(this.stand);
+    }
+    this.stand = standMark(info, this.bench.topY);
+    this.scene.add(this.stand);
+  }
+
+  /** How wide the kit laid out on the bench is (half its width, m), for the bench view. */
+  setKitSpan(half: number) {
+    this.kitSpan = Math.max(0.42, half);
   }
 
   setPose(uid: number, p: [number, number, number], q: [number, number, number, number]) {
@@ -267,7 +286,7 @@ export class Bench3D {
     const aspect = this.camera.aspect;
     const fitR = aspect < 1 ? 2.6 / Math.max(aspect, 0.45) : 2.35;
     switch (name) {
-      case 'fit': this.cad.set(kitView(aspect, this.camera.fov)); break;
+      case 'fit': this.cad.set(this.frameBench(kitView(aspect, this.camera.fov, this.kitSpan))); break;
       case 'top': this.cad.set({ target: t, r: fitR * 0.95, theta: 0, phi: Math.PI / 2 - 0.001 }); break;
       case 'front': this.cad.set({ target: [0, this.bench.topY + 0.06, 0], r: fitR, theta: 0, phi: 0.06 }); break;
       case 'side': this.cad.set({ target: [0, this.bench.topY + 0.06, 0], r: fitR * 0.85, theta: Math.PI / 2, phi: 0.12 }); break;
@@ -275,12 +294,61 @@ export class Bench3D {
     }
   }
 
+  /** The bench view, moved and backed off (or closed in) so every part on the bench and the
+   *  engine stand are in the picture, seen from the same direction. */
+  private frameBench(s: CamState): CamState {
+    const top = this.bench.topY;
+    const pts: THREE.Vector3[] = [];
+    const box = new THREE.Box3();
+    const add = (b: THREE.Box3) => {
+      for (const x of [b.min.x, b.max.x]) for (const y of [b.min.y, b.max.y]) for (const z of [b.min.z, b.max.z]) pts.push(new THREE.Vector3(x, y, z));
+    };
+    for (const v of this.views.values()) {
+      const p = v.mesh.position;
+      if (p.y < top - 0.05 || p.y > top + 0.5 || Math.abs(p.x) > this.bench.length / 2 || Math.abs(p.z) > this.bench.depth / 2) continue;
+      add(box.setFromObject(v.mesh));
+    }
+    const c = this.engineInfo?.center;
+    if (c) add(box.set(new THREE.Vector3(c[0] - 0.14, top, c[2] - 0.12), new THREE.Vector3(c[0] + 0.14, top + 0.02, c[2] + 0.12)));
+    if (pts.length < 16) return s;
+    const cam = new THREE.PerspectiveCamera(this.camera.fov, this.camera.aspect, 0.01, 50);
+    const tanY = Math.tan(THREE.MathUtils.degToRad(cam.fov / 2)), tanX = tanY * cam.aspect;
+    const t = new THREE.Vector3(...s.target);
+    const right = new THREE.Vector3(), up = new THREE.Vector3(), q = new THREE.Vector3();
+    let r = s.r;
+    for (let i = 0; i < 10; i++) {
+      const cp = Math.cos(s.phi);
+      cam.position.set(t.x + r * cp * Math.sin(s.theta), t.y + r * Math.sin(s.phi), t.z + r * cp * Math.cos(s.theta));
+      cam.lookAt(t);
+      cam.updateMatrixWorld();
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (const p of pts) {
+        q.copy(p).project(cam);
+        x0 = Math.min(x0, q.x); x1 = Math.max(x1, q.x); y0 = Math.min(y0, q.y); y1 = Math.max(y1, q.y);
+      }
+      // Centre what is seen (at the target's distance), then size it to the frame, clear of
+      // the view buttons along the top and the readout along the bottom.
+      right.setFromMatrixColumn(cam.matrixWorld, 0);
+      up.setFromMatrixColumn(cam.matrixWorld, 1);
+      t.addScaledVector(right, ((x0 + x1) / 2) * r * tanX).addScaledVector(up, ((y0 + y1) / 2) * r * tanY);
+      r *= Math.max((x1 - x0) / 2 / 0.92, (y1 - y0) / 2 / 0.72);
+    }
+    return { target: [t.x, t.y, t.z], r: THREE.MathUtils.clamp(r, 0.6, 5), theta: s.theta, phi: s.phi };
+  }
+
   /** Close in on the engine stand. */
   lookAtEngine() {
     const c = this.engineInfo?.center;
     if (!c) return;
+    // Frame where the kit's parts sit, so a big single or a boxer fits as the bench single does.
+    const box = new THREE.Box3();
+    for (const code of this.engineInfo!.codes) box.expandByPoint(new THREE.Vector3(...this.engineInfo!.slots[code].at));
+    box.expandByPoint(new THREE.Vector3(0, this.engineInfo!.base, 0));
+    const size = box.getSize(new THREE.Vector3()), mid = box.getCenter(new THREE.Vector3());
+    // The bench single is tall: the view has room to spare across it, so width counts less.
+    const grow = Math.max(1, (size.x + 0.1) / 0.5, (size.y + 0.08) / 0.427);
     const narrow = this.camera.aspect < 1;
-    this.cad.set({ target: [c[0] - 0.01, c[1] + 0.04, c[2]], r: narrow ? 1.0 : 0.7, theta: 0.42, phi: 0.32 });
+    this.cad.set({ target: [c[0] + mid.x - 0.01, c[1] + mid.y - 0.03, c[2] + mid.z], r: (narrow ? 1.0 : 0.7) * grow, theta: 0.42, phi: 0.32 });
   }
 
   focus(uid: number | null, size: number) {
@@ -517,7 +585,7 @@ export class Bench3D {
   /** The plane a fitted moving part is dragged in, or null for a loose part. Falls back to a
    *  camera-facing plane when the crank axis points across the view (the plane would be edge-on). */
   private turnPlane(v: PartView, hit: THREE.Vector3): THREE.Plane | null {
-    if (v.spec.kit == null || !this.engineInfo || !MOVING_SLOTS.includes(v.spec.kit)) return null;
+    if (v.spec.kit == null || !this.engineInfo || !MOVING.includes(kindOf(v.spec.kit))) return null;
     if (decodeState(this.kernel.snap.asm)?.bodies[v.spec.kit] !== v.kid) return null;
     const axis = new THREE.Vector3(0, 0, 1);
     const look = new THREE.Vector3().subVectors(this.camera.position, hit).normalize();
@@ -617,19 +685,23 @@ export class Bench3D {
     if (!this.engineInfo) return;
     const st = decodeState(this.kernel.snap.asm);
     if (!st) return;
-    const head = this.views.get(this.uidOfSlot(st, SLOT.head) ?? -1)?.mesh;
-    if (head) {
-      const h = this.engineInfo.head;
-      const vin = head.getObjectByName('valve-in'), vex = head.getObjectByName('valve-ex');
-      if (vin) vin.position.y = h - (st.gas?.liftIn ?? 0);
-      if (vex) vex.position.y = h - (st.gas?.liftEx ?? 0);
-    }
-    const carb = this.views.get(this.uidOfSlot(st, SLOT.carb) ?? -1)?.mesh;
-    if (carb) {
-      const t = carb.getObjectByName('throttle');
-      if (t) t.rotation.z = -st.throttle * 1.2;
-      const c = carb.getObjectByName('choke');
-      if (c) c.rotation.y = st.choke ? -1.2 : 0;
+    for (let c = 0; c < st.cylinders; c++) {
+      const gas = st.cyl[c];
+      const head = this.views.get(this.uidOfSlot(st, partCode(SLOT.head, c)) ?? -1)?.mesh;
+      if (head) {
+        const h = this.engineInfo.head;
+        const vin = head.getObjectByName('valve-in'), vex = head.getObjectByName('valve-ex');
+        if (vin) vin.position.y = h - (gas?.liftIn ?? 0);
+        if (vex) vex.position.y = h - (gas?.liftEx ?? 0);
+      }
+      const carb = this.views.get(this.uidOfSlot(st, partCode(SLOT.carb, c)) ?? -1)?.mesh;
+      if (carb) {
+        const t = carb.getObjectByName('throttle');
+        // The plate, wherever the governor has put it.
+        if (t) t.rotation.z = -(gas?.plate ?? st.throttle) * 1.2;
+        const ch = carb.getObjectByName('choke');
+        if (ch) ch.rotation.y = st.choke ? -1.2 : 0;
+      }
     }
     const tank = this.views.get(this.uidOfSlot(st, SLOT.tank) ?? -1)?.mesh;
     if (tank) {

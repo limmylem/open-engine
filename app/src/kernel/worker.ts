@@ -58,13 +58,18 @@ function out(ptr: number): number[] {
   return Array.from(f64(ptr, k.fo_out_len()));
 }
 
+function kitMass(code: number): number[] | null {
+  const m = out((k.fo_asm_mass as (c: number) => number)(code));
+  return m.length === 8 ? m : null;
+}
+
 function snapshot() {
   const asm = out(k.fo_asm_state());
-  let trace: number[] | undefined;
+  let trace: number[][] | undefined;
   const now = performance.now();
   if (now - traceAt > 250) {
     traceAt = now;
-    trace = out((k.fo_asm_trace as () => number)());
+    trace = Array.from({ length: asm[0] || 1 }, (_, c) => out((k.fo_asm_trace as (c: number) => number)(c)));
   }
   const ptr = k.fo_snapshot();
   const len = k.fo_snapshot_len();
@@ -113,6 +118,15 @@ ctx.onmessage = (ev: MessageEvent<ToWorker>) => {
       const id = k.fo_add_part(m.kind, a, b, c, m.density, ms, md, e, r, p[0], p[1], p[2], q[0], q[1], q[2], q[3]);
       if (id && m.vel) k.fo_set_state(id, p[0], p[1], p[2], q[0], q[1], q[2], q[3], ...m.vel);
       post({ t: 'added', req: m.req, id, mass: id ? massOf(m.kind, m.params, m.density) : null });
+      break;
+    }
+    case 'addKit': {
+      const [ms, md, e, r] = m.surface;
+      const { p, q } = m.pose;
+      const spawn = k.fo_asm_spawn as (...a: number[]) => number;
+      const id = spawn(m.code, ms, md, e, r, p[0], p[1], p[2], q[0], q[1], q[2], q[3]);
+      if (id && m.vel) k.fo_set_state(id, p[0], p[1], p[2], q[0], q[1], q[2], q[3], ...m.vel);
+      post({ t: 'added', req: m.req, id, mass: id ? kitMass(m.code) : null });
       break;
     }
     case 'mass':

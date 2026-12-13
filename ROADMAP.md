@@ -5,9 +5,9 @@
 
 | | |
 |---|---|
-| **Document version** | 1.2 |
+| **Document version** | 1.3 |
 | **Date** | 2026-12-13 |
-| **Status** | Sprint 2 built: you can build and run a single-cylinder engine from parts, with a tutorial (see section 42). |
+| **Status** | Sprint 3 built: you can design a single or a twin, build it from parts and run it, with or without a governor (see section 42). |
 | **Scope** | Whole product: from an empty 3D bench to a 1.0 release and beyond |
 
 ---
@@ -65,7 +65,7 @@
 39. [Risk register](#39-risk-register)
 40. [Effort and timeline](#40-effort-and-timeline)
 41. [Open decisions](#41-open-decisions)
-42. [Immediate next steps (Sprints 1 and 2)](#42-immediate-next-steps-sprints-1-and-2)
+42. [Immediate next steps (Sprints 1–3)](#42-immediate-next-steps-sprints-13)
 
 **Appendices**
 
@@ -1381,7 +1381,7 @@ These need an answer from the project owner; each has a recommended default.
 | Name | "Open Engine" (the repository name); "Firing Order" was the first placeholder | Confirm before Stage G |
 | Bench wood | Maple / oak / beech | Maple butcher block |
 
-## 42. Immediate next steps (Sprints 1 and 2)
+## 42. Immediate next steps (Sprints 1–3)
 
 When building starts, the first sprint covers Phase 0 and the start of Phase 1:
 
@@ -1426,11 +1426,31 @@ The plan for Sprint 2 was to finish Phase 1 and start Phases 2 and 3. It was re-
   - Phase 1's screenshot baselines, lamp controls and measuring tape;
   - Phase 2's snap-to-grid, rotate gizmo, duplicate and part search.
 
-**Sprint 3 (next):**
-- Make the kit parametric: bore, stroke, rod length, compression ratio, cam timing, and parts drawn from the catalog.
-- Add a second cylinder (twins: inline, V and flat), with the firing order from the crank's layout.
-- Add a governor.
-- Pick up the deferred editor work.
+### Sprint 3 status (2026-12-13): done, editor work deferred again
+
+The plan was to make the kit parametric, add a second cylinder, add a governor, and pick up the deferred editor work. The first three are built; the editor work is deferred again, so the sprint went into the engine.
+
+- **A parametric engine (`mech::design`).**
+  - The designer takes bore, stroke, rod length, compression ratio, the four valve events and the flywheel's diameter, refuses what can't be built (with the reason), and works out what follows: displacement, ratios, firing intervals, valve durations, rev limit and piston speed.
+  - Every part of the kit is sized from the design: the crank's throw and pins, the rod, the piston, the barrel, the chamber (solved from the compression ratio), valves, carburettor bore and crankcase.
+  - The rev limiter keeps the bench single's mean piston speed.
+  - "Parts drawn from the catalog" became parts drawn from the design: the kit is generated, not picked part by part. Picking individual catalog parts waits for the free-form designer (Phase 13).
+- **Twins (Phase 14, the first of it).**
+  - Inline 360° and 180°, V-twins of 40–120° on a shared pin, and flat twins, each with its own crankshaft and crankcase.
+  - Each cylinder has its own gas model on the shared crank. The firing intervals come from the crank's layout, and the validation suite checks all four layouts to within 1° (scenarios 015–018).
+  - One tank feeds both carburettors.
+- **A governor (from Phase 10).** A proportional flyweight governor with a dashpot on the throttle plate: 8 % droop, steady to ±3 rpm under load (scenario 019). With it on, the throttle lever sets the speed.
+- **Scaled engines are validated:** a 445 cc single and an oversquare 80 × 40 mm single stay in the IMEP, efficiency and volumetric-efficiency ranges of real engines (scenarios 020–021). The oversquare one needs more spark advance, as real ones do.
+- **The decisions are recorded in `docs/adr/0004`,** with the limits: no intake or exhaust wave dynamics (so long cams don't pay yet), no knock, at most two cylinders, and shaking forces not yet shown.
+- **Deferred again, to Sprint 4:**
+  - Phase 1's screenshot baselines, lamp controls and measuring tape;
+  - Phase 2's snap-to-grid, rotate gizmo, duplicate and part search.
+
+**Sprint 4 (next):**
+- Feel the shaking: mount the engine on the bench through rubber mounts instead of a weld, so an unbalanced engine shakes and an inline 180° twin rocks; add balance weights to the crank's design.
+- More cylinders: open the layouts to three and four (inline 3 and 4, V4, flat 4), with firing orders from the crank.
+- Start Phase 8: intake and exhaust pipes of a chosen length, so cam timing and pipe tuning start to pay at speed.
+- The deferred editor work, first, before anything else is added to the editor.
 
 ---
 

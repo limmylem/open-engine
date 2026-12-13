@@ -3,14 +3,23 @@
 A 3D, physics-first engine design sandbox. You start at a flat wooden workbench. A parts cabinet holds the mechanical parts you need to build an engine, including engines nobody has built yet. Nothing is scripted: the physics decides whether your design runs.
 
 - **Plan:** [ROADMAP.md](ROADMAP.md) covers the vision, the physics fidelity contract, 25 build phases, the parts catalog and the validation plan.
-- **Status:** Sprint 2 is built: you can build a single-cylinder four-stroke engine from its parts on the bench, start it, and run it on simulated physics. Sprint 1 gave the bench, the parts cabinet, a CAD camera and a validated rigid-body kernel.
+- **Status:** Sprint 3 is built: you can design an engine (a single or a twin, any bore, stroke, rod, compression and cam timing), build it from its parts on the bench, start it, and run it on simulated physics, with or without a governor. Sprint 2 gave the first buildable engine and the tutorial; Sprint 1 gave the bench, the parts cabinet, a CAD camera and a validated rigid-body kernel.
 - **New here?** Follow [the tutorial](docs/TUTORIAL.md), or press **Tutorial** in the game.
 
 ## What works today
 
-### Build and run an engine
+### Design an engine
 
-- **The engine kit.** Twelve parts for a 196 cc air-cooled single (68 × 54 mm, 8.5 : 1): crankcase, crankshaft, flywheel, connecting rod, cylinder, piston, cylinder head, spark plug, carburettor, exhaust, fuel tank and starter motor.
+- **Layouts.** A single, an inline twin with its crank pins together (360°) or opposite (180°), a V-twin of any angle from 40° to 120° with both rods on one pin, or a flat (boxer) twin.
+- **Dimensions.** Bore 40–110 mm, stroke 30–100 mm, connecting rod, compression ratio 5–14 : 1, the four valve events, and the flywheel's diameter. The designer refuses what can't be built, and says why.
+- **What follows from it,** worked out as you type: displacement, bore : stroke and rod : crank ratios, firing intervals, valve durations and overlap, the rev limit and piston speed there, and a rough power figure.
+- **Presets** to start from: the bench single, a big single, a short-stroke revver, both parallel twins, two V-twins and a boxer.
+- **Build this engine.** The stand takes the old engine apart and lays out the new kit, every part sized from your numbers: a two-throw crank for an inline twin, a long shared pin for a V-twin, a V-shaped or flat crankcase, heads and carburettors scaled to the bore.
+- **The firing order comes from the crank.** Each cylinder has its own gas model pushing on the same crankshaft. An inline 180° twin fires 180° then 540° apart, and a 90° V-twin 270° then 450°, because that is when its pistons reach the top, not because a table says so.
+
+### Build and run it
+
+- **The engine kit.** The stock kit is twelve parts for a 196 cc air-cooled single (68 × 54 mm, 8.5 : 1): crankcase, crankshaft, flywheel, connecting rod, cylinder, piston, cylinder head, spark plug, carburettor, exhaust, fuel tank and starter motor. A twin has nineteen: each cylinder has its own rod, cylinder, piston, head, plug, carburettor and exhaust.
 - **Build it by hand.** Drag each part onto the engine stand and a green ghost shows where it fits; let go and it goes on. Parts go on in a real build order, and come off in reverse.
 - **Moving parts are real bodies.** The crankshaft and flywheel turn in their bearings on hinges, the piston slides in its bore, and the rod links them. You can turn the flywheel by hand and watch the piston follow through the cutaway.
 - **Simulated gas.** The cylinder's gas is simulated through every stroke:
@@ -20,10 +29,11 @@ A 3D, physics-first engine design sandbox. You start at a flat wooden workbench.
 
   Torque, speed and power come out of that; none of them is a lookup table.
 - **Real starting behaviour.** A cold engine needs the choke, because only part of the petrol evaporates on cold metal. Once it is warm, the choke floods it.
+- **A governor.** A flyweight governor with a dashpot works the throttle plate to hold a speed, drooping 8 % from no load to full load as real ones do. With it on, the throttle lever sets the speed.
 - **Engine panel.**
-  - Controls: starter, ignition, choke, throttle and a brake load.
-  - Readings: rpm, brake power, IMEP, efficiency, volumetric efficiency, manifold pressure, λ, peak pressure, wall and exhaust temperatures, and fuel.
-  - A live pressure–volume loop of the last cycle.
+  - Controls: starter, ignition, choke, governor, throttle (or governed speed) and a brake load.
+  - Readings: rpm, brake power, IMEP, efficiency, volumetric efficiency, manifold pressure, λ, peak pressure, wall and exhaust temperatures, and fuel; on a twin, each cylinder side by side.
+  - A live pressure–volume loop of the last cycle, one per cylinder.
 - **Cutaway view,** animated valves, throttle and choke levers, and a fuel gauge on the tank.
 - **Guided tutorial** in the game, from the empty bench to a running engine under load.
 
@@ -45,8 +55,10 @@ A 3D, physics-first engine design sandbox. You start at a flat wooden workbench.
 /kernel       Rust workspace
   /core       units, constants, ambient conditions, clock
   /mech       part shapes, mass properties, the rigid-body world, contacts, joints,
+              engine designs and their layouts,
               the gas-coupled engine and the engine-kit assembly
-  /thermo     the cylinder's gas: properties, valve and throttle flow, combustion, heat loss
+  /thermo     the cylinder's gas: properties, valve and throttle flow, combustion, heat loss,
+              and the governor on its throttle
   /wasm       the WebAssembly interface (a plain C ABI, no imports)
   /validate   headless validation runner
 /validation   scenarios with analytic answers and tolerances
@@ -71,10 +83,10 @@ cd app && npm ci && npm run dev
 
 | Command | What it checks |
 |---|---|
-| `cargo test --manifest-path kernel/Cargo.toml` | Unit tests: units, mass properties, free fall, resting contact, joints, gas properties, and building the engine kit, starting it, and failing to start it cold without the choke |
+| `cargo test --manifest-path kernel/Cargo.toml` | Unit tests: units, mass properties, free fall, resting contact, joints, gas properties, design limits, firing intervals, building the engine kit, starting it, failing to start it cold without the choke, every twin layout running, and the governor holding speed under load |
 | `cargo run --release --manifest-path kernel/Cargo.toml -p fo-validate` | The validation scenarios against analytic answers, plus a performance canary. It writes `validation/report.md` and fails on any miss. |
 | `cd app && npm run build && npm run typecheck` | The app builds and type-checks |
-| `cd app && npm run preview` then `npm run test:e2e` | A browser smoke test: the kit settles on the bench, a dropped ball lands, the hand tool moves a part, the engine builds and starts, the phone layout fits, and nothing logs errors |
+| `cd app && npm run preview` then `npm run test:e2e` | A browser smoke test: the kit settles on the bench, a dropped ball lands, the hand tool moves a part, the engine builds and starts, a V-twin is designed, built and runs on both cylinders, the phone layout fits, and nothing logs errors |
 
 ### Validation results
 
@@ -93,4 +105,8 @@ cd app && npm ci && npm run dev
 | Sealed cylinder, motored | p·V^γ held to 0.002 % |
 | Air-standard Otto cycle in the running crank train | efficiency 57.4 % against 57.5 % theory |
 | The bench single, full throttle, 14 N·m | 4,171 rpm, 6.1 kW, IMEP 10.3 bar, indicated efficiency 33 %, volumetric efficiency 80 %, every cycle fired |
+| Twins at full throttle, 28 N·m: inline 360°, inline 180°, V 90°, flat | fire 359/361°, 180/540°, 270/450° and 360/360° apart, against 360/360°, 180/540°, 270/450° and 360/360° from the crank |
+| The bench single on its governor, set to 3,600 rpm | 3,653 ± 44 rpm unloaded; 3,425 ± 3 rpm under 10 N·m, where its 8 % droop predicts 3,439 |
+| A 445 cc big single (90 × 70 mm), 37 N·m | IMEP 11.3 bar, indicated efficiency 34 %, volumetric efficiency 85 % |
+| An oversquare 80 × 40 mm single at 10.5 : 1, spark 28° | IMEP 9.8 bar, indicated efficiency 32 %, volumetric efficiency 78 % |
 | Performance canary | about 45,000 substeps/s, 22× real time |

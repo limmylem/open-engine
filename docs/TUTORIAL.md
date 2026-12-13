@@ -115,7 +115,24 @@ Power is torque × speed: 10 N·m at about 4,200 rpm is about 4.4 kW, roughly 6 
 - **Turn the mixture screw.** Too lean and it starts to misfire; too rich and it wastes fuel and loses power.
 - **Switch off the ignition.** The engine coasts down on its flywheel and stops.
 - **Take off the spark plug while it runs.** Same result, the hard way.
-- **Run out of fuel.** The fuel gauge on the tank drops as it runs; **Fill tank** tops it up.
+- **Run out of fuel.** The fuel gauge on the tank drops as it runs; **Fill the tank** tops it up.
+- **Switch on the governor.** The throttle lever now sets a speed, and flyweights work the throttle plate to hold it. Add load: the plate opens and the speed sags a little (the governor's droop), then holds. Take the load off and it closes again.
+
+## Design your own engine
+
+Open the **Design** tab (beside **Engine**). Pick a layout and size it:
+
+- **Layout:** a single, an inline twin with its pistons rising together (360°) or opposite (180°), a V-twin from 40° to 120°, or a flat twin.
+- **Bore, stroke and rod:** displacement follows, and so does the rev limit, which keeps the bench single's mean piston speed. The rod must be 2.8–6 times the crank throw.
+- **Compression ratio:** higher burns the fuel more efficiently.
+- **Cam timing:** when each valve opens and closes, in degrees from the dead centres.
+- **Flywheel:** a bigger one carries a single more smoothly between its power strokes.
+
+"What follows" works out what you have drawn as you type, including when each cylinder fires. Press **Build this engine**: the stand takes the old engine apart and lays out the new kit on the bench, every part sized from your numbers. Build it the same way as the single, then start it.
+
+On a twin the Engine panel shows each cylinder's readings side by side, and draws a p–V loop for each. Watch the inline 180° twin's two cylinders fire 180° then 540° apart, as its crank dictates.
+
+A wide, short engine needs more spark advance than the single: its flame has further to go. Try 28° on an 80 × 40 mm single and watch its peak pressure move back towards 15° after top dead centre.
 
 ## What the numbers mean
 
@@ -141,5 +158,7 @@ The thermodynamics and the mechanics are checked against textbook answers in the
 - Compressing gas in the sealed cylinder follows p·V^γ = constant to within 0.002 %.
 - A motored air-standard Otto cycle matches the theoretical efficiency.
 - The fired engine at full throttle with 14 N·m on the brake makes an IMEP of about 10 bar at about 33 % indicated efficiency. That is in the range of real small air-cooled engines.
+- Every twin fires at the angles its crank dictates, to within a degree.
+- The governor settles where its droop predicts, to within 15 rpm.
 
-[ADR 0003](adr/0003-joints-and-the-engine.md) describes the models and the shortcuts they take.
+[ADR 0003](adr/0003-joints-and-the-engine.md) describes the models and the shortcuts they take, and [ADR 0004](adr/0004-designs-twins-and-the-governor.md) how designs, twins and the governor work.

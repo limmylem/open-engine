@@ -35,8 +35,8 @@ export class KernelClient {
   bench: Bench | null = null;
   wasmBytes = 0;
   snap: Snapshot = { time: 0, kinetic: 0, potential: 0, speed: 1, stepsPerSec: 0, bodies: new Map(), asm: [] };
-  /** The engine's last full cycle: pressure (Pa) then volume (m³), 720 each; empty when there is no engine. */
-  trace: number[] = [];
+  /** Each cylinder's last full cycle: pressure (Pa) then volume (m³), 720 each; empty while it has no gas. */
+  trace: number[][] = [];
   private req = 1;
   private pending = new Map<number, Pending>();
   private readyWaiters: ((b: Bench) => void)[] = [];
@@ -106,6 +106,15 @@ export class KernelClient {
     return new Promise((res) => {
       this.pending.set(req, (m) => m.t === 'added' && res({ id: m.id, mass: m.mass }));
       this.send({ t: 'add', req, kind, params, density, surface, pose, vel });
+    });
+  }
+
+  /** A loose copy of the engine kit's part with this code. */
+  addKit(code: number, surface: [number, number, number, number], pose: Pose, vel?: [number, number, number, number, number, number]): Promise<{ id: number; mass: MassProps | null }> {
+    const req = this.req++;
+    return new Promise((res) => {
+      this.pending.set(req, (m) => m.t === 'added' && res({ id: m.id, mass: m.mass }));
+      this.send({ t: 'addKit', req, code, surface, pose, vel });
     });
   }
 

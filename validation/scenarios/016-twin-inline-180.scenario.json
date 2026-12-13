@@ -1,0 +1,14 @@
+{
+  "name": "Parallel twin, 180° crank: firing intervals",
+  "kind": "twin_firing",
+  "reference": "A twin fires each cylinder once per 720°; which of its two TDCs fires is chosen to space the firings evenly. Inline 360° and flat twins: 360°/360°; inline 180°: 180°/540°; V-twin of angle θ on a common pin: (360 − θ)°/(360 + θ)° (Heywood ch. 1; Taylor, The Internal-Combustion Engine in Theory and Practice, vol. 2, ch. 8)",
+  "params": {
+    "layout": 2,
+    "load_nm": 28.0,
+    "wall_k": 420.0,
+    "settle_s": 3.0
+  },
+  "tolerance": {
+    "interval_deg": 12.0
+  }
+}

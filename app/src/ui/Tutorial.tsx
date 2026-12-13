@@ -1,9 +1,9 @@
 // The guided first build: a card that walks through fitting the kit and starting the engine,
 // moving on by itself as each step is done.
 import { useEffect, useRef, useState } from 'react';
-import { KIT, SLOT, type EngineState } from '../engine/kit';
-import { engineState, fitPart, selectSlot, useStore, viewRef } from '../store';
-import { useTick } from './EnginePanel';
+import { engineInfo, isStock, partName, SLOT, STOCK, type EngineState } from '../engine/kit';
+import { engineState, fitPart, selectSlot, setDesign, useStore, viewRef } from '../store';
+import { engineSummary, useTick } from './EnginePanel';
 
 interface Ctx {
   st: EngineState | null;
@@ -109,7 +109,7 @@ export const STEPS: Step[] = [
   },
   {
     title: 'You built a running engine',
-    body: 'Things to try: close the throttle and watch the manifold pressure drop; move the spark advance and watch where peak pressure lands; lean the mixture screw until it misfires; switch off the ignition; or take off the spark plug while it runs. Everything you see comes from the physics.',
+    body: 'Things to try: switch on the governor and change the load, and watch it hold the speed; close the throttle and watch the manifold pressure drop; move the spark advance and watch where peak pressure lands; lean the mixture screw until it misfires; or take off the spark plug while it runs. Then open Design to draw your own engine: a bigger single, or a twin. Everything you see comes from the physics.',
     panel: true,
   },
 ];
@@ -162,6 +162,7 @@ export function Tutorial() {
   }, [done, step, doneAt]);
 
   if (step == null || !s) return null;
+  const info = engineInfo();
   const go = (n: number | null) => useStore.setState({ tutorial: n });
   const last = step === STEPS.length - 1;
   return (
@@ -171,12 +172,18 @@ export function Tutorial() {
         <button className="ghost" onClick={() => go(null)} aria-label="Close the tutorial">Close</button>
       </div>
       <h2 id="tut-title">{done ? '✓ ' : ''}{s.title}</h2>
+      {info && !isStock(info.design) && (
+        <div className="stock">
+          <span>This tutorial builds the bench single, and the stand is set up for {engineSummary(info).split(' · ')[0].replace(/^([A-UW-Z])/, (c) => c.toLowerCase()).replace(/^/, 'a ')}.</span>
+          <button onClick={() => setDesign(STOCK)}>Switch to the bench single</button>
+        </div>
+      )}
       <p>{s.body}</p>
       {s.checklist && (
         <ul className="check">
           {s.checklist.map((slot) => (
             <li key={slot} className={st?.fitted[slot] ? 'ok' : ''}>
-              <button className="linkish" onClick={() => showPart(slot)}>{KIT[slot].name}</button>
+              <button className="linkish" onClick={() => showPart(slot)}>{partName(slot)}</button>
               <span>{st?.fitted[slot] ? 'fitted' : ''}</span>
             </li>
           ))}

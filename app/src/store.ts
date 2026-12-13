@@ -1,10 +1,13 @@
 // Editor state and every action that changes the bench (all undoable where it matters).
 import * as THREE from 'three';
 import { create } from 'zustand';
-import { CONTROL, decodeState, engineInfo, KIT, SLOT, SLOTS, type EngineState } from './engine/kit';
+import {
+  applyDesign, CONTROL, cylOf, decodeState, DESIGN_PROBLEM, engineInfo, isStock, KIT, kindOf, loadEngineInfo, partName, SLOT, STOCK,
+  type Design, type EngineState,
+} from './engine/kit';
 import type { KernelClient, MassProps } from './kernel/client';
 import type { Pose } from './kernel/protocol';
-import { extent, kernelCode, kernelDensity, kernelParams, kitSpec, materialByKey, specProblem, type PartSpec, type Units } from './parts/catalog';
+import { extent, kernelCode, kernelDensity, kernelParams, kitExtent, kitSpec, materialByKey, specProblem, type PartSpec, type Units } from './parts/catalog';
 import type { Bench3D, SnapHint } from './scene/bench3d';
 import type { CamState } from './scene/camera';
 import { disposeObject, partMesh } from './scene/parts';
@@ -51,7 +54,9 @@ export interface State {
   /** Tutorial step, or null when the tutorial is closed. */
   tutorial: number | null;
   /** What the right-hand panel shows. */
-  panel: 'engine' | 'part';
+  panel: 'engine' | 'part' | 'design';
+  /** Counts design changes (so views of the kit refresh). */
+  designs: number;
 }
 
 export const useStore = create<State>(() => ({
@@ -74,6 +79,7 @@ export const useStore = create<State>(() => ({
   note: null,
   tutorial: null,
   panel: 'engine',
+  designs: 0,
 }));
 
 const set = useStore.setState;
@@ -115,8 +121,15 @@ function dropPose(spec: PartSpec): Pose {
   return { p: [c.x + jitter(), y, c.z + jitter()], q: [q.x, q.y, q.z, q.w] };
 }
 
+/** A kernel body for a spec: stock from its shape and material, a kit part from its code. */
+function body(spec: PartSpec, pose: Pose, vel?: [number, number, number, number, number, number]) {
+  return spec.kit != null
+    ? kernel.addKit(spec.kit, surface(spec), pose, vel)
+    : kernel.add(kernelCode(spec), kernelParams(spec), kernelDensity(spec), surface(spec), pose, vel);
+}
+
 async function spawn(uid: number, spec: PartSpec, pose: Pose, vel?: [number, number, number, number, number, number]) {
-  const { id, mass } = await kernel.add(kernelCode(spec), kernelParams(spec), kernelDensity(spec), surface(spec), pose, vel);
+  const { id, mass } = await body(spec, pose, vel);
   if (!id) throw new Error('The kernel rejected this part.');
   view.addPart(uid, id, spec);
   view.setPose(uid, pose.p, pose.q);
@@ -256,22 +269,23 @@ export function engineState(): EngineState | null {
 }
 
 /** Why a part cannot be fitted yet (the first part it needs that is missing), or null. */
-export function fitProblem(slot: number): string | null {
+export function fitProblem(code: number): string | null {
   const info = engineInfo();
   const st = engineState();
   if (!info || !st) return 'The engine stand is not ready.';
-  if (st.fitted[slot]) return 'Already fitted.';
-  const need = info.slots[slot].needs.find((n) => !st.fitted[n]);
-  return need == null ? null : `Fit the ${KIT[need].name.toLowerCase()} first.`;
+  if (!info.slots[code]) return 'That part is not in this engine’s kit.';
+  if (st.fitted[code]) return 'Already fitted.';
+  const need = info.slots[code].needs.find((n) => !st.fitted[n]);
+  return need == null ? null : `Fit the ${partName(need).toLowerCase()} first.`;
 }
 
 /** Why a fitted part cannot come off yet (a part fitted on top of it), or null. */
-export function unfitProblem(slot: number): string | null {
+export function unfitProblem(code: number): string | null {
   const info = engineInfo();
   const st = engineState();
   if (!info || !st) return null;
-  const on = info.slots.findIndex((g, i) => st.fitted[i] && g.needs.includes(slot));
-  return on < 0 ? null : `Take off the ${KIT[on].name.toLowerCase()} first.`;
+  const on = info.codes.find((c) => st.fitted[c] && info.slots[c].needs.includes(code));
+  return on == null ? null : `Take off the ${partName(on).toLowerCase()} first.`;
 }
 
 function quat(e: THREE.Euler): [number, number, number, number] {
@@ -279,30 +293,37 @@ function quat(e: THREE.Euler): [number, number, number, number] {
   return [q.x, q.y, q.z, q.w];
 }
 
-/** Where a part's kernel body sits once fitted, given the crank angle now. */
-export function socketPose(slot: number): Pose {
+const Z = new THREE.Vector3(0, 0, 1);
+
+/** Where a part's kernel body sits once fitted, given the crank angle now (as the kernel's
+ *  `Assembly::socket` works it out). */
+export function socketPose(code: number): Pose {
   const info = engineInfo()!;
   const c = new THREE.Vector3(...info.center);
-  const g = info.slots[slot];
+  const g = info.slots[code];
+  const kind = kindOf(code);
   const alpha = THREE.MathUtils.degToRad(engineState()?.crank ?? 0);
+  const f = info.frames[Math.min(cylOf(code), info.frames.length - 1)];
   const r = info.stroke / 2, l = info.rod;
-  const pin = new THREE.Vector3(-r * Math.sin(alpha), r * Math.cos(alpha), 0);
-  const beta = Math.asin((-r / l) * Math.sin(alpha));
-  const wrist = new THREE.Vector3(0, r * Math.cos(alpha) + l * Math.cos(beta), 0);
-  const com = (s: number) => new THREE.Vector3(...info.pieces.get(s)!.com);
-  switch (slot) {
+  const th = alpha + f.pin - f.angle;
+  const turn = new THREE.Quaternion().setFromAxisAngle(Z, f.angle);
+  const dz = new THREE.Vector3(0, 0, f.z);
+  const beta = Math.asin((-r / l) * Math.sin(th));
+  const com = (k: number) => new THREE.Vector3(...info.pieces.get(k)!.com);
+  const out = (p: THREE.Vector3, q: THREE.Quaternion): Pose => ({ p: [p.x, p.y, p.z], q: [q.x, q.y, q.z, q.w] });
+  switch (kind) {
     case SLOT.crankshaft: return { p: [c.x, c.y, c.z], q: [0, 0, 0, 1] };
     case SLOT.rod: {
-      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), beta);
-      const p = c.clone().add(pin).add(com(SLOT.rod).applyQuaternion(q));
-      return { p: [p.x, p.y, p.z], q: [q.x, q.y, q.z, q.w] };
+      const pin = new THREE.Vector3(-r * Math.sin(th), r * Math.cos(th), 0).applyQuaternion(turn).add(dz);
+      const q = turn.clone().multiply(new THREE.Quaternion().setFromAxisAngle(Z, beta));
+      return out(c.clone().add(pin).add(com(SLOT.rod).applyQuaternion(q)), q);
     }
     case SLOT.piston: {
-      const p = c.clone().add(wrist).add(com(SLOT.piston));
-      return { p: [p.x, p.y, p.z], q: [0, 0, 0, 1] };
+      const wrist = new THREE.Vector3(0, r * Math.cos(th) + l * Math.cos(beta), 0).applyQuaternion(turn).add(dz);
+      return out(c.clone().add(wrist).add(com(SLOT.piston).applyQuaternion(turn)), turn);
     }
     case SLOT.flywheel: {
-      const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), alpha).multiply(new THREE.Quaternion(...g.rot));
+      const q = new THREE.Quaternion().setFromAxisAngle(Z, alpha).multiply(new THREE.Quaternion(...g.rot));
       return { p: [c.x + g.at[0], c.y + g.at[1], c.z + g.at[2]], q: [q.x, q.y, q.z, q.w] };
     }
     default:
@@ -332,7 +353,7 @@ export function snapHint(uid: number, hand: THREE.Vector3, aim: THREE.Ray | null
   return aim && aim.distanceToPoint(at) < SNAP_AIM ? s : null;
 }
 
-const uidOf = (slot: number) => get().parts.find((p) => p.spec.kit === slot)?.uid;
+const uidOf = (code: number) => get().parts.find((p) => p.spec.kit === code)?.uid;
 
 /** Fit a loose kit part to the engine. */
 export async function fitPart(uid: number, record = true): Promise<boolean> {
@@ -349,7 +370,7 @@ export async function fitPart(uid: number, record = true): Promise<boolean> {
   const id = (await kernel.call('fo_asm_install', slot)) as number;
   if (id <= 0) {
     // Should not happen (we checked first): put the part back where it was.
-    const { id: back } = await kernel.add(kernelCode(rec.spec), kernelParams(rec.spec), kernelDensity(rec.spec), surface(rec.spec), before ?? kitPose(slot));
+    const { id: back } = await body(rec.spec, before ?? kitPose(slot));
     view.rebind(uid, back, false, false);
     set((s) => ({ parts: s.parts.map((p) => (p.uid === uid ? { ...p, kid: back } : p)), note: 'That part would not fit.' }));
     return false;
@@ -357,7 +378,7 @@ export async function fitPart(uid: number, record = true): Promise<boolean> {
   placeFitted(uid, slot, id);
   set((s) => ({
     parts: s.parts.map((p) => (p.uid === uid ? { ...p, kid: id, fitted: true } : p)),
-    note: `${KIT[slot].name} fitted.`,
+    note: `${partName(slot)} fitted.`,
     ...(record ? { past: [...s.past, { type: 'fit' as const, uid }], future: [] } : {}),
   }));
   return true;
@@ -365,7 +386,7 @@ export async function fitPart(uid: number, record = true): Promise<boolean> {
 
 function placeFitted(uid: number, slot: number, id: number) {
   const info = engineInfo()!;
-  const fixed = !info.slots[slot].moves;
+  const fixed = !info.slots[slot]?.moves;
   view.rebind(uid, id, fixed, true);
   const s = socketPose(slot);
   view.setPose(uid, s.p, s.q);
@@ -387,46 +408,149 @@ export async function unfitPart(uid: number, record = true): Promise<boolean> {
     return false;
   }
   const pose = kitPose(slot);
-  const { id, mass } = await kernel.add(kernelCode(rec.spec), kernelParams(rec.spec), kernelDensity(rec.spec), surface(rec.spec), pose);
+  const { id, mass } = await body(rec.spec, pose);
   view.rebind(uid, id, false, false);
   view.setPose(uid, pose.p, pose.q);
   set((s) => ({
     parts: s.parts.map((p) => (p.uid === uid ? { ...p, kid: id, fitted: false, mass: mass ?? p.mass } : p)),
-    note: `${KIT[slot].name} taken off.`,
+    note: `${partName(slot)} taken off.`,
     ...(record ? { past: [...s.past, { type: 'unfit' as const, uid }], future: [] } : {}),
   }));
   return true;
 }
 
-const restOffset: number[] = [];
+/** How each kit part lies in the tray: its orientation, and its resting box (half-extents
+ *  across the bench, the height of its origin above its lowest point, and the box's centre
+ *  from its origin), by code. Emptied when the design changes. */
+let resting = new Map<number, { e: THREE.Euler; lift: number; hx: number; hz: number; cx: number; cz: number }>();
 
-/** A kit part's place in the tray at the front of the bench, resting on the bench. */
-export function kitPose(slot: number): Pose {
-  const k = KIT[slot];
-  const e = k.lying === 'flat' ? new THREE.Euler(Math.PI / 2, 0, 0) : k.lying === 'side' ? new THREE.Euler(0, 0, Math.PI / 2) : new THREE.Euler();
-  if (restOffset[slot] == null) {
-    const m = partMesh(kitSpec(slot));
+function rest(code: number) {
+  let r = resting.get(code);
+  if (!r) {
+    const k = KIT[kindOf(code)];
+    const e = k.lying === 'flat' ? new THREE.Euler(Math.PI / 2, 0, 0) : k.lying === 'side' ? new THREE.Euler(0, 0, Math.PI / 2) : new THREE.Euler();
+    const m = partMesh(kitSpec(code));
     m.quaternion.setFromEuler(e);
     m.updateMatrixWorld(true);
-    restOffset[slot] = -new THREE.Box3().setFromObject(m).min.y;
+    const b = new THREE.Box3().setFromObject(m);
     disposeObject(m);
+    r = { e, lift: -b.min.y, hx: (b.max.x - b.min.x) / 2, hz: (b.max.z - b.min.z) / 2, cx: (b.max.x + b.min.x) / 2, cz: (b.max.z + b.min.z) / 2 };
+    resting.set(code, r);
   }
+  return r;
+}
+
+/** Where each part of a kit other than the stock single's lies (x, z of its origin), packed
+ *  in rows across the front of the bench in build order, and half the kit's width. */
+let packed: { at: Map<number, [number, number]>; span: number } | null = null;
+
+function pack(): { at: Map<number, [number, number]>; span: number } {
+  if (packed) return packed;
+  const info = engineInfo()!;
+  const gap = 0.025, z0 = 0.03, deepest = 0.56;
+  let best: { at: Map<number, [number, number]>; span: number } | null = null;
+  for (const width of [0.84, 1.1, 1.4, 1.8]) {
+    const at = new Map<number, [number, number]>();
+    let row: number[] = [], rowW = 0, z = z0;
+    const flush = () => {
+      const d = Math.max(...row.map((c) => rest(c).hz));
+      let x = -rowW / 2;
+      for (const c of row) {
+        const r = rest(c);
+        at.set(c, [x + r.hx - r.cx, z + d - r.cz]);
+        x += 2 * r.hx + gap;
+      }
+      z += 2 * d + gap;
+      row = [];
+      rowW = 0;
+    };
+    for (const c of info.codes) {
+      const w = 2 * rest(c).hx;
+      if (row.length && rowW + gap + w > width) flush();
+      rowW += (row.length ? gap : 0) + w;
+      row.push(c);
+    }
+    if (row.length) flush();
+    best = { at, span: width / 2 };
+    if (z - gap <= deepest) break;
+  }
+  packed = best!;
+  return packed;
+}
+
+/** Half the width of the kit as it is laid out, m. */
+export function kitSpan(): number {
+  const info = engineInfo();
+  return !info || isStock(info.design) ? 0.42 : pack().span;
+}
+
+/** A kit part's place in the tray at the front of the bench, resting on the bench. */
+export function kitPose(code: number): Pose {
+  const info = engineInfo()!;
+  const r = rest(code);
+  const [x, z] = isStock(info.design) ? KIT[kindOf(code)].tray : pack().at.get(code) ?? [0, 0.3];
   const top = view.bench.topY;
-  return { p: [k.tray[0], top + restOffset[slot] + 0.003, k.tray[1]], q: quat(e) };
+  return { p: [x, top + r.lift + 0.003, z], q: quat(r.e) };
+}
+
+/** Kit layout and redesigns run one at a time: one started while another is still spawning
+ *  parts would lay out a second kit, or keep parts drawn for the old design. */
+let kitJobs: Promise<unknown> = Promise.resolve();
+function oneAtATime<T>(job: () => Promise<T>): Promise<T> {
+  const run = kitJobs.then(job, job);
+  kitJobs = run.catch(() => undefined);
+  return run;
 }
 
 /** Put any kit part that is not on the bench (or on the engine) back in the tray. */
-export async function layoutKit() {
+export const layoutKit = () => oneAtATime(layoutKitNow);
+
+async function layoutKitNow() {
+  const info = engineInfo();
+  if (!info) return;
   const have = new Set(get().parts.filter((p) => p.spec.kit != null).map((p) => p.spec.kit));
   const items: Item[] = [];
-  for (let slot = 0; slot < SLOTS; slot++) {
-    if (have.has(slot)) continue;
+  for (const code of info.codes) {
+    if (have.has(code)) continue;
     const uid = nextUid++;
-    const pose = kitPose(slot);
-    await spawn(uid, kitSpec(slot), pose);
-    items.push({ uid, spec: kitSpec(slot), pose });
+    const pose = kitPose(code);
+    await spawn(uid, kitSpec(code), pose);
+    items.push({ uid, spec: kitSpec(code), pose });
   }
   if (items.length) set((s) => ({ past: [...s.past, { type: 'add', items }], future: [] }));
+}
+
+/** The design the engine stand builds now. */
+export const currentDesign = (): Design => engineInfo()?.design ?? STOCK;
+
+/** Build a new engine: every kit part leaves the bench (the engine comes apart), the stand
+ *  takes the new design, and its kit is laid out. Returns why the design can't be built, or
+ *  null. Not undoable. */
+export const setDesign = (d: Design, lay = true): Promise<string | null> => oneAtATime(() => setDesignNow(d, lay));
+
+async function setDesignNow(d: Design, lay: boolean): Promise<string | null> {
+  const kitUids = get().parts.filter((p) => p.spec.kit != null).map((p) => p.uid);
+  const code = await applyDesign(kernel, d);
+  if (code !== 0) return DESIGN_PROBLEM[code] ?? 'That engine can’t be built.';
+  // The kernel took the fitted parts off and out of the world; the loose ones go too.
+  const recs = get().parts.filter((p) => kitUids.includes(p.uid));
+  kernel.remove(recs.filter((r) => !r.fitted).map((r) => r.kid));
+  recs.forEach((r) => view.removePart(r.uid));
+  set((s) => ({
+    parts: s.parts.filter((p) => !kitUids.includes(p.uid)),
+    selected: s.selected != null && kitUids.includes(s.selected) ? null : s.selected,
+    past: [],
+    future: [],
+  }));
+  resting = new Map();
+  packed = null;
+  kitExtent.length = 0;
+  const info = await loadEngineInfo(kernel);
+  view.setEngine(info);
+  view.setKitSpan(kitSpan());
+  if (lay) await layoutKitNow();
+  set({ past: [], future: [], designs: get().designs + 1 });
+  return null;
 }
 
 /** Select a kit part, wherever it is. */
@@ -439,6 +563,8 @@ export function setControl(key: number, value: number) {
   kernel.call('fo_asm_set', key, value);
 }
 
+export { isStock, STOCK };
+
 export function setCutaway(on: boolean) {
   set({ cutaway: on });
   view.setCutaway(on);
@@ -449,12 +575,14 @@ export { CONTROL };
 // ---------- saving ----------
 
 export interface Saved {
-  v: 1 | 2;
+  v: 1 | 2 | 3;
   parts: { spec: PartSpec; pose: Pose; fitted?: boolean }[];
   units: Units;
   grid: boolean;
   cam?: CamState;
-  engine?: { throttle: number; afr: number; advance: number; choke: boolean; brake: number; fuel: number };
+  engine?: { throttle: number; afr: number; advance: number; choke: boolean; brake: number; fuel: number; governor?: boolean };
+  /** The engine's design (v3; earlier saves are the stock single). */
+  design?: Design;
   cutaway?: boolean;
   tutorial?: number | null;
 }
@@ -463,12 +591,13 @@ export function saveState(): Saved {
   const s = get();
   const st = engineState();
   return {
-    v: 2,
+    v: 3,
+    design: engineInfo()?.design,
     parts: s.parts.map((p) => ({ spec: p.spec, pose: poseOf(p.kid) ?? { p: [0, 1, 0], q: [0, 0, 0, 1] }, fitted: p.fitted || undefined })),
     units: s.units,
     grid: s.grid,
     cam: view ? structuredClone(view.cad.goal) : undefined,
-    engine: st ? { throttle: st.throttle, afr: st.afr, advance: st.advance, choke: st.choke, brake: st.brake, fuel: st.fuel } : undefined,
+    engine: st ? { throttle: st.throttle, afr: st.afr, advance: st.advance, choke: st.choke, brake: st.brake, fuel: st.fuel, governor: st.governor } : undefined,
     cutaway: s.cutaway,
     tutorial: s.tutorial,
   };
@@ -477,6 +606,11 @@ export function saveState(): Saved {
 export async function restore(d: Saved) {
   setUnits(d.units === 'in' ? 'in' : 'mm');
   setGrid(d.grid !== false);
+  // The stand takes the saved design first, so the kit's parts exist to put back.
+  if (d.design && JSON.stringify(d.design) !== JSON.stringify(currentDesign())) {
+    if (await setDesign(d.design, false)) await setDesign(STOCK, false);
+  }
+  view.setKitSpan(kitSpan());
   const fitted: { spec: PartSpec }[] = [];
   for (const p of d.parts ?? []) {
     if (specProblem(p.spec)) continue;
@@ -487,7 +621,8 @@ export async function restore(d: Saved) {
     await spawn(nextUid++, p.spec, p.pose);
   }
   // Rebuild the engine in the order it goes together.
-  fitted.sort((a, b) => a.spec.kit! - b.spec.kit!);
+  const order = engineInfo()!.codes;
+  fitted.sort((a, b) => order.indexOf(a.spec.kit!) - order.indexOf(b.spec.kit!));
   for (const p of fitted) {
     const slot = p.spec.kit!;
     const id = (await kernel.call('fo_asm_install', slot)) as number;
@@ -496,7 +631,8 @@ export async function restore(d: Saved) {
       continue;
     }
     const uid = nextUid++;
-    const mass = await kernel.mass(kernelCode(p.spec), kernelParams(p.spec), kernelDensity(p.spec));
+    const m = await kernel.list('fo_asm_mass', slot);
+    const mass = m.length === 8 ? m : null;
     view.addPart(uid, id, p.spec);
     set((s) => ({ parts: [...s.parts, { uid, kid: id, spec: p.spec, mass, fitted: true }] }));
     placeFitted(uid, slot, id);
@@ -508,7 +644,8 @@ export async function restore(d: Saved) {
     setControl(CONTROL.advance, e.advance);
     setControl(CONTROL.choke, e.choke ? 1 : 0);
     setControl(CONTROL.brake, e.brake);
+    setControl(CONTROL.governor, e.governor ? 1 : 0);
   }
   setCutaway(d.cutaway !== false);
-  set({ selected: null, past: [], future: [], booted: true, tutorial: d.tutorial === undefined ? 0 : d.tutorial });
+  set({ selected: null, past: [], future: [], tutorial: d.tutorial === undefined ? 0 : d.tutorial });
 }

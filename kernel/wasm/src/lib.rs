@@ -3,9 +3,8 @@
 //! No wasm-bindgen: plain `extern "C"` functions with numeric arguments, and
 //! results read straight out of linear memory as Float64Array views.
 
-use fo_mech::assembly::{Assembly, Slot, ALL, SLOTS, TANK_KG};
-use fo_mech::rig::RigSpec;
-use fo_mech::{bench, Grab, PartShape, Rotation, Surface, Vector, World};
+use fo_mech::assembly::{p0, Assembly, Part, Slot, CODES, ERR_NO_SUCH_PART, TANK_KG};
+use fo_mech::{bench, Design, Grab, Layout, PartShape, Rotation, Surface, Vector, World};
 use std::f64::consts::PI;
 
 struct State {
@@ -30,7 +29,7 @@ pub const SNAP_HEADER: usize = 4;
 
 #[no_mangle]
 pub extern "C" fn fo_version() -> u32 {
-    2
+    3
 }
 
 #[no_mangle]
@@ -144,7 +143,11 @@ pub extern "C" fn fo_set_state(
 
 #[no_mangle]
 pub extern "C" fn fo_step(n: u32) {
-    st().world.step(n);
+    let s = st();
+    s.world.step(n);
+    if let Some(a) = s.asm.as_mut() {
+        a.tick(&mut s.world);
+    }
 }
 
 /// Grab part `id` at local point (lx, ly, lz) and pull it toward world target (tx, ty, tz).
@@ -202,9 +205,15 @@ pub extern "C" fn fo_snapshot_len() -> u32 {
 
 // ---------- the engine on the bench ----------
 
+/// Where the engine stand's crank axis is unless the app says otherwise (the bench single's
+/// feet on the bench; a new design moves it up or down to stand on its own feet).
+fn stand() -> Vector {
+    Vector::new(0.0, bench::TOP_Y + 0.105, -0.15)
+}
+
 fn asm() -> (&'static mut Assembly, &'static mut World) {
     let s = st();
-    let a = s.asm.get_or_insert_with(|| Assembly::new(RigSpec::bench_single(Vector::ZERO), Vector::new(0.0, bench::TOP_Y + 0.105, -0.15)));
+    let a = s.asm.get_or_insert_with(|| Assembly::new(Design::stock(), stand()));
     (a, &mut s.world)
 }
 
@@ -215,83 +224,187 @@ fn put(v: &[f64]) -> *const f64 {
     s.out.as_ptr()
 }
 
-/// Set up the engine stand with its crank axis at (x, y, z).
-#[no_mangle]
-pub extern "C" fn fo_asm_new(x: f64, y: f64, z: f64) {
-    let s = st();
-    if let Some(a) = s.asm.as_mut() {
-        for slot in ALL.iter().rev() {
-            let _ = a.remove(&mut s.world, *slot);
+/// Take every fitted part off the engine (their bodies leave the world).
+fn strip(a: &mut Assembly, w: &mut World) {
+    for p in a.parts().into_iter().rev() {
+        if a.is_fitted(p) {
+            let id = a.body[p.code()];
+            let _ = a.remove(w, p);
+            w.remove(id);
         }
     }
-    s.asm = Some(Assembly::new(RigSpec::bench_single(Vector::ZERO), Vector::new(x, y, z)));
 }
 
-/// Engine geometry and the parts kit. Header (24 values):
-/// [slots, cx, cy, cz, bore, stroke, rod, rj, lp, ch, squish, deck, head, base,
-///  fly_r, fly_h, fly_z, half_len, rp, rod_w, rs, compression ratio, tank kg, displacement]
-/// then per slot (16 values): [shape code, a, b, c, mass kg, density, moves, at x, y, z,
-/// q x, y, z, w, needs bitmask, 0].
+/// A part of this engine's kit, from its code (kind + 12 × cylinder).
+fn part(a: &Assembly, code: u32) -> Option<Part> {
+    Part::from_code(code).filter(|p| a.has(*p))
+}
+
+/// Set up the engine stand with its crank axis at (x, y, z), keeping the design.
+#[no_mangle]
+pub extern "C" fn fo_asm_new(x: f64, y: f64, z: f64) {
+    let (a, w) = asm();
+    strip(a, w);
+    let design = a.design;
+    st().asm = Some(Assembly::new(design, Vector::new(x, y, z)));
+}
+
+/// Design the engine the stand will take: layout (0 single, 1 inline twin 360°, 2 inline twin
+/// 180°, 3 V-twin, 4 flat twin), the V's angle (°), bore, stroke and rod length (m),
+/// compression ratio, valve events (° before/after the dead centres: intake opens, intake
+/// closes, exhaust opens, exhaust closes) and flywheel diameter (m). Returns 0, or why it
+/// can't be built: 1 bore, 2 stroke, 3 rod, 4 compression, 5 valve timing, 6 flywheel,
+/// 7 V angle, 8 unknown layout. On success every fitted part comes off (their bodies leave the
+/// world) and the stand takes the new kit; the controls are kept.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fo_asm_design(
+    layout: u32, vee: f64, bore: f64, stroke: f64, rod: f64, cr: f64, ivo: f64, ivc: f64, evo: f64, evc: f64, flywheel: f64,
+) -> i32 {
+    let Some(layout) = Layout::from_code(layout, vee) else { return 8 };
+    let d = Design { layout, bore, stroke, rod, compression: cr, ivo, ivc, evo, evc, flywheel };
+    if let Err(e) = d.check() {
+        return e as i32;
+    }
+    let (a, w) = asm();
+    strip(a, w);
+    let mut b = Assembly::new(d, a.center);
+    // The stand's height follows the engine: its feet on the bench.
+    b.center.y = bench::TOP_Y - b.geo.base;
+    b.settings = a.settings;
+    b.settings.rev_limit = d.rev_limit() * PI / 30.0;
+    b.governor = a.governor;
+    b.fuel = a.fuel;
+    st().asm = Some(b);
+    0
+}
+
+/// Values in `fo_asm_info`'s header, per cylinder frame, and per part.
+pub const INFO_HEADER: usize = 48;
+pub const INFO_FRAME: usize = 6;
+pub const INFO_PART: usize = 20;
+
+/// The engine's design and geometry and its kit. Header (`INFO_HEADER` values):
+/// [parts, cx, cy, cz, layout, V angle °, cylinders, bore, stroke, rod, rj, lp, ch, squish,
+///  deck, head, base, fly_r, fly_h, fly_z, half_len, rp, rod_w, rs, compression ratio (built),
+///  tank kg, displacement (all cylinders), k, kc, head_h, sweep, case x, case top, case z,
+///  compression ratio (asked), ivo, ivc, evo, evc, flywheel Ø, rev limit rpm, web_t, pitch,
+///  governed rpm low, high, 0, 0, 0];
+/// then per cylinder (`INFO_FRAME`): [angle rad, z, pin rad, side, fires at °, 0];
+/// then per part (`INFO_PART`): [code, kind, cylinder, shape code, a, b, c, mass kg, density,
+/// moves, at x, y, z, q x, y, z, w, needs (bitmask of codes), 0, 0].
 #[no_mangle]
 pub extern "C" fn fo_asm_info() -> *const f64 {
     let (a, _) = asm();
     let g = a.geo;
     let sp = a.spec;
+    let d = a.design;
     let area = 0.25 * PI * sp.bore * sp.bore;
-    let vd = area * sp.stroke;
     let vc = sp.chamber + area * sp.squish;
+    let (layout, vee) = d.layout.code();
+    let (cx, ctop, cz) = a.case_box();
+    let parts = a.parts();
     let mut v = vec![
-        SLOTS as f64, a.center.x, a.center.y, a.center.z, sp.bore, sp.stroke, sp.rod, sp.rj, sp.lp, sp.ch, sp.squish,
-        g.deck, g.head, g.base, g.fly_r, g.fly_h, g.fly_z, g.cd.half_len, g.cd.rp, g.rod_w, g.rd.rs, (vd + vc) / vc, TANK_KG, vd,
+        parts.len() as f64, a.center.x, a.center.y, a.center.z, layout as f64, vee, a.cylinders() as f64,
+        sp.bore, sp.stroke, sp.rod, sp.rj, sp.lp, sp.ch, sp.squish,
+        g.deck, g.head, g.base, g.fly_r, g.fly_h, g.fly_z, g.half_len, g.cd.rp, g.rod_w, g.rd.rs,
+        (d.swept() + vc) / vc, TANK_KG, d.displacement(), g.k, g.kc, g.head_h, g.sweep, cx, ctop, cz,
+        d.compression, d.ivo, d.ivc, d.evo, d.evc, d.flywheel, d.rev_limit(), g.cd.web_t, d.pitch(),
+        a.governed_speed(0.0) * 30.0 / PI, a.governed_speed(1.0) * 30.0 / PI, 0.0, 0.0, 0.0,
     ];
-    for slot in ALL {
-        let i = a.info(slot);
+    debug_assert_eq!(v.len(), INFO_HEADER);
+    for f in &a.frames {
+        v.extend_from_slice(&[f.angle, f.z, f.pin, f.side, f.fire, 0.0]);
+    }
+    for p in parts {
+        let i = a.info(p);
         let (k, p0, p1, p2) = i.shape.code_params();
-        let needs = slot.needs().iter().fold(0u32, |m, n| m | (1 << (*n as u32)));
+        let needs = p.needs().iter().fold(0u32, |m, n| m | (1 << n.code()));
         v.extend_from_slice(&[
-            k as f64, p0, p1, p2, i.mass, a.density(slot), slot.moves() as u32 as f64, i.at.x, i.at.y, i.at.z,
-            i.rot.x, i.rot.y, i.rot.z, i.rot.w, needs as f64, 0.0,
+            p.code() as f64, p.kind as u32 as f64, p.cyl as f64, k as f64, p0, p1, p2, i.mass, a.density(p),
+            p.kind.moves() as u32 as f64, i.at.x, i.at.y, i.at.z, i.rot.x, i.rot.y, i.rot.z, i.rot.w, needs as f64, 0.0, 0.0,
         ]);
     }
     put(&v)
 }
 
-/// Fit a part: the new body's id, or −1 already fitted, −2 a part it needs is missing.
+/// The primitives a kit part is drawn from: as `fo_pieces`, for the part with this code.
 #[no_mangle]
-pub extern "C" fn fo_asm_install(slot: u32) -> i32 {
+pub extern "C" fn fo_asm_pieces(code: u32) -> *const f64 {
+    let (a, _) = asm();
+    let Some(p) = part(a, code) else { return put(&[0.0]) };
+    let shape = a.info(p).shape;
+    let pcs = shape.pieces_flat();
+    let com = shape.mass_props(1.0).com;
+    let mut v = vec![pcs.len() as f64, com[0], com[1], com[2]];
+    for pc in pcs {
+        v.extend_from_slice(&pc);
+    }
+    put(&v)
+}
+
+/// Put a loose copy of a kit part in the world, with its real mass: the new body's id, or 0.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fo_asm_spawn(
+    code: u32, mu_s: f64, mu_d: f64, restitution: f64, rolling: f64,
+    px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64,
+) -> u32 {
     let (a, w) = asm();
-    match Slot::from_code(slot) {
-        Some(s) => match a.install(w, s) {
-            0 => a.body[s as usize] as i32,
+    let Some(p) = part(a, code) else { return 0 };
+    let shape = a.info(p).shape;
+    let surface = Surface { mu_static: mu_s, mu_dynamic: mu_d, restitution, rolling };
+    w.add_part(shape, a.density(p), surface, Vector::new(px, py, pz), Rotation::from_xyzw(qx, qy, qz, qw)).0
+}
+
+/// Mass properties of a kit part, as `fo_mass` gives them; empty if there is no such part.
+#[no_mangle]
+pub extern "C" fn fo_asm_mass(code: u32) -> *const f64 {
+    let (a, _) = asm();
+    let Some(p) = part(a, code) else { return put(&[]) };
+    let m = a.info(p).shape.mass_props(a.density(p));
+    put(&[m.volume, m.mass, m.inertia[0], m.inertia[1], m.inertia[2], m.com[0], m.com[1], m.com[2]])
+}
+
+/// Fit a part: the new body's id, or −1 already fitted, −2 a part it needs is missing,
+/// −5 no such part in this kit.
+#[no_mangle]
+pub extern "C" fn fo_asm_install(code: u32) -> i32 {
+    let (a, w) = asm();
+    match part(a, code) {
+        Some(p) => match a.install(w, p) {
+            0 => a.body[p.code()] as i32,
             e => -e,
         },
-        None => -9,
+        None => -ERR_NO_SUCH_PART,
     }
 }
 
-/// Take a part off: [code, x, y, z, qx, qy, qz, qw] (code 0 on success, 3 not fitted, 4 holds other parts).
+/// Take a part off: [code, x, y, z, qx, qy, qz, qw] (code 0 on success, 3 not fitted, 4 holds
+/// other parts, 5 no such part).
 #[no_mangle]
-pub extern "C" fn fo_asm_remove(slot: u32) -> *const f64 {
+pub extern "C" fn fo_asm_remove(code: u32) -> *const f64 {
     let (a, w) = asm();
-    let Some(s) = Slot::from_code(slot) else { return put(&[-1.0]) };
-    match a.remove(w, s) {
-        Ok(p) => put(&[0.0, p.x.x, p.x.y, p.x.z, p.q.x, p.q.y, p.q.z, p.q.w]),
+    let Some(p) = part(a, code) else { return put(&[ERR_NO_SUCH_PART as f64]) };
+    match a.remove(w, p) {
+        Ok(pl) => put(&[0.0, pl.x.x, pl.x.y, pl.x.z, pl.q.x, pl.q.y, pl.q.z, pl.q.w]),
         Err(e) => put(&[e as f64]),
     }
 }
 
 /// Where a part's body would sit if fitted now: [x, y, z, qx, qy, qz, qw].
 #[no_mangle]
-pub extern "C" fn fo_asm_socket(slot: u32) -> *const f64 {
+pub extern "C" fn fo_asm_socket(code: u32) -> *const f64 {
     let (a, w) = asm();
-    let Some(s) = Slot::from_code(slot) else { return put(&[0.0; 7]) };
-    let p = a.socket(w, s);
-    put(&[p.x.x, p.x.y, p.x.z, p.q.x, p.q.y, p.q.z, p.q.w])
+    let Some(p) = part(a, code) else { return put(&[0.0; 7]) };
+    let pl = a.socket(w, p);
+    put(&[pl.x.x, pl.x.y, pl.x.z, pl.q.x, pl.q.y, pl.q.z, pl.q.w])
 }
 
-/// Driver's controls. 0 throttle (0–1), 1 mixture (air–fuel ratio), 2 spark advance (°),
-/// 3 ignition (0/1), 4 choke (0/1), 5 starter (0/1), 6 brake load (N·m), 7 add fuel (kg),
-/// 8 rev limit (rpm, 0 = none).
+/// Driver's controls. 0 throttle lever (0–1: the plate, or with the governor on, the speed it
+/// holds), 1 mixture (air–fuel ratio), 2 spark advance (°), 3 ignition (0/1), 4 choke (0/1),
+/// 5 starter (0/1), 6 brake load (N·m), 7 add fuel (kg), 8 rev limit (rpm, 0 = none),
+/// 9 governor (0/1).
 #[no_mangle]
 pub extern "C" fn fo_asm_set(key: u32, value: f64) {
     let (a, w) = asm();
@@ -304,26 +417,38 @@ pub extern "C" fn fo_asm_set(key: u32, value: f64) {
         2 => a.settings.advance = value.clamp(-10.0, 60.0),
         3 => a.settings.ignition = value != 0.0,
         4 => a.settings.choke = value != 0.0,
-        5 => a.starter = value != 0.0 && a.is_fitted(Slot::Starter),
-        6 => a.brake = value.clamp(0.0, 100.0),
+        5 => a.starter = value != 0.0 && a.is_fitted(p0(Slot::Starter)),
+        6 => a.brake = value.clamp(0.0, 200.0),
         7 => {
             a.refuel(w, value);
             return;
         }
         8 => a.settings.rev_limit = value.max(0.0) * PI / 30.0,
+        9 => a.governor = value != 0.0,
         _ => return,
     }
     a.refresh(w);
 }
 
-/// Fitted parts and live engine readings. See `app/src/kernel/protocol.ts` (ENGINE_FIELDS)
-/// for the layout: [engine id, crank joint, fitted bitmask, body id × 12, then readings].
+/// Values before the first cylinder's block in `fo_asm_state`, and per cylinder.
+pub const STATE_HEADER: usize = 48;
+pub const STATE_GAS: usize = 32;
+
+/// Fitted parts and live engine readings. Header (`STATE_HEADER` values):
+/// [cylinders, crank joint, fitted bitmask (by code), body id × 24 (by code), rpm, crank °,
+///  throttle lever, afr, advance, ignition, choke, starter, brake, fuel kg, motor N·m,
+///  loss N·m, governor (0/1), governed rpm, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// then per cylinder (`STATE_GAS`): [has gas, cycle °, p, T, manifold p, λ, wall skin K,
+/// fuel kg/s, intake lift, exhaust lift, burned fraction, volume, cycles, last cycle's work,
+/// duration, fuel trapped, air trapped, fired, misfired, peak p, peak at °, exhaust T,
+/// heat loss, fuel burned, struck, ambient p, wall bulk K, vaporised, plate, 0, 0, 0].
+/// See `app/src/engine/kit.ts` (decodeState).
 #[no_mangle]
 pub extern "C" fn fo_asm_state() -> *const f64 {
     let (a, w) = asm();
-    let mut v = Vec::with_capacity(64);
-    let mask = ALL.iter().fold(0u32, |m, s| if a.is_fitted(*s) { m | (1 << (*s as u32)) } else { m });
-    v.extend_from_slice(&[a.engine as f64, a.main as f64, mask as f64]);
+    let mut v = Vec::with_capacity(STATE_HEADER + 2 * STATE_GAS);
+    let mask = (0..CODES as u32).fold(0u32, |m, c| if Part::from_code(c).is_some_and(|p| a.is_fitted(p)) { m | (1 << c) } else { m });
+    v.extend_from_slice(&[a.cylinders() as f64, a.main as f64, mask as f64]);
     v.extend(a.body.iter().map(|b| *b as f64));
     let crank = w.joint(a.main);
     let omega = crank.map_or(0.0, |j| j.rate);
@@ -343,52 +468,61 @@ pub extern "C" fn fo_asm_state() -> *const f64 {
         fuel,
         crank.map_or(0.0, |j| j.drive),
         crank.map_or(0.0, |j| j.loss),
+        a.governor as u32 as f64,
+        a.governed_speed(s.throttle) * 30.0 / PI,
     ]);
-    match w.engine(a.engine) {
-        Some(e) => {
-            let g = &e.gas;
-            let l = &g.last;
-            v.extend_from_slice(&[
-                1.0,
-                e.cycle_angle(&w.joints),
-                g.p(),
-                g.t(),
-                g.man_p(),
-                g.lambda(),
-                g.wall,
-                g.fuel_rate,
-                g.lift_in,
-                g.lift_ex,
-                g.xb,
-                g.v,
-                g.cycles as f64,
-                l.work,
-                l.duration,
-                l.fuel_trapped,
-                l.air_trapped,
-                l.fired as u32 as f64,
-                l.misfire as u32 as f64,
-                l.peak_p,
-                l.peak_deg,
-                if l.ex_mass > 0.0 { l.ex_heat / l.ex_mass } else { 0.0 },
-                l.heat_loss,
-                l.fuel_burned,
-                e.struck as u32 as f64,
-                w.ambient.pressure_pa,
-                g.wall_bulk,
-                g.vaporised(),
-            ]);
+    v.resize(STATE_HEADER, 0.0);
+    for k in 0..a.cylinders() {
+        let start = v.len();
+        match w.engine(a.engine[k]) {
+            Some(e) => {
+                let g = &e.gas;
+                let l = &g.last;
+                v.extend_from_slice(&[
+                    1.0,
+                    e.cycle_angle(&w.joints),
+                    g.p(),
+                    g.t(),
+                    g.man_p(),
+                    g.lambda(),
+                    g.wall,
+                    g.fuel_rate,
+                    g.lift_in,
+                    g.lift_ex,
+                    g.xb,
+                    g.v,
+                    g.cycles as f64,
+                    l.work,
+                    l.duration,
+                    l.fuel_trapped,
+                    l.air_trapped,
+                    l.fired as u32 as f64,
+                    l.misfire as u32 as f64,
+                    l.peak_p,
+                    l.peak_deg,
+                    if l.ex_mass > 0.0 { l.ex_heat / l.ex_mass } else { 0.0 },
+                    l.heat_loss,
+                    l.fuel_burned,
+                    e.struck as u32 as f64,
+                    w.ambient.pressure_pa,
+                    g.wall_bulk,
+                    g.vaporised(),
+                    g.plate,
+                ]);
+            }
+            None => v.push(0.0),
         }
-        None => v.push(0.0),
+        v.resize(start + STATE_GAS, 0.0);
     }
     put(&v)
 }
 
-/// The last full cycle's pressure (Pa) and volume (m³) by crank degree: 720 + 720 values.
+/// A cylinder's last full cycle: pressure (Pa) and volume (m³) by crank degree, 720 + 720
+/// values; empty while it has no gas.
 #[no_mangle]
-pub extern "C" fn fo_asm_trace() -> *const f64 {
+pub extern "C" fn fo_asm_trace(cyl: u32) -> *const f64 {
     let (a, w) = asm();
-    match w.engine(a.engine) {
+    match a.engine.get(cyl as usize).and_then(|e| w.engine(*e)) {
         Some(e) => {
             let mut v = Vec::with_capacity(1440);
             v.extend_from_slice(&e.gas.last_p);

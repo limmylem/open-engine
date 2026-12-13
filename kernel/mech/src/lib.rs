@@ -6,6 +6,7 @@
 //! (from fo-thermo) pushes on real pistons.
 
 pub mod assembly;
+pub mod design;
 pub mod engine;
 pub mod joint;
 pub mod mass;
@@ -14,6 +15,7 @@ pub mod world;
 
 pub use fo_core;
 pub use fo_thermo;
+pub use design::{CylFrame, Design, Layout};
 pub use engine::{Engine, EngineSpec};
 pub use joint::{Joint, JointKind, Motor};
 pub use mass::{crank_dims, mesh_mass_props, piston_dims, rod_dims, MassProps, PartShape};

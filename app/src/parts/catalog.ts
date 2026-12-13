@@ -1,6 +1,6 @@
 // Stock materials and parts, and the engine kit's parts.
 // Sizes are SI metres internally; the UI shows mm or inches.
-import { KIT, engineInfo } from '../engine/kit';
+import { KIT, engineInfo, kindOf, partName } from '../engine/kit';
 
 export type ShapeKind = 0 | 1 | 2 | 3 | 4; // cylinder, tube, block, ball, hex (kernel codes)
 
@@ -56,24 +56,24 @@ export interface PartSpec {
   kind: ShapeKind;
   dims: [number, number, number];
   material: string;
-  /** Engine kit part: its slot in the engine (see engine/kit.ts). Its shape comes from the kernel. */
+  /** Engine kit part: its code (kind + 12 × cylinder, see engine/kit.ts). Its shape and mass come from the kernel. */
   kit?: number;
 }
 
 /** The spec of an engine kit part. */
-export function kitSpec(slot: number): PartSpec {
-  const k = KIT[slot];
-  return { name: k.name, kind: 2, dims: [0, 0, 0], material: k.material, kit: slot };
+export function kitSpec(code: number): PartSpec {
+  const k = KIT[kindOf(code)];
+  return { name: partName(code), kind: 2, dims: [0, 0, 0], material: k.material, kit: code };
 }
 
-/** Kernel shape code of a spec (stock codes 0–4; kit parts may be crank 5, rod 6, piston 7). */
+/** Kernel shape code of a stock spec (0–4). Kit parts are made by the kernel from their code. */
 export function kernelCode(s: PartSpec): number {
-  return s.kit != null ? engineInfo()!.slots[s.kit].code : s.kind;
+  return s.kind;
 }
 
-/** Density the kernel gets for a spec: the material's, or a kit part's effective density. */
+/** Density the kernel gets for a stock spec: its material's. */
 export function kernelDensity(s: PartSpec): number {
-  return s.kit != null ? engineInfo()!.slots[s.kit].density : materialByKey(s.material).density;
+  return materialByKey(s.material).density;
 }
 
 export const PRESETS: PartSpec[] = [
@@ -91,7 +91,6 @@ export const PRESETS: PartSpec[] = [
 
 /** Kernel parameters (radii, half-sizes are handled in the kernel) from a spec. */
 export function kernelParams(s: PartSpec): [number, number, number] {
-  if (s.kit != null) return engineInfo()!.slots[s.kit].params;
   const [a, b, c] = s.dims;
   switch (s.kind) {
     case 0: return [a / 2, b, 0];
@@ -104,7 +103,7 @@ export function kernelParams(s: PartSpec): [number, number, number] {
 
 /** Plain-language check before anything reaches the kernel. */
 export function specProblem(s: PartSpec): string | null {
-  if (s.kit != null) return s.kit >= 0 && s.kit < KIT.length && engineInfo() ? null : 'Unknown engine part.';
+  if (s.kit != null) return engineInfo()?.slots[s.kit] ? null : 'Not a part of this engine’s kit.';
   const def = SHAPES.find((d) => d.kind === s.kind)!;
   for (let i = 0; i < 3; i++) {
     if (!def.dims[i]) continue;
@@ -149,11 +148,12 @@ export function fmtMass(kg: number, u: Units): string {
   return kg < 1 ? `${(kg * 1000).toFixed(1)} g` : `${kg.toFixed(3)} kg`;
 }
 
-/** Longest extent of each kit part, filled in when its mesh is first built. */
+/** Longest extent of each kit part by code, filled in when its mesh is first built (and
+ *  emptied when the design changes). */
 export const kitExtent: number[] = [];
 
 export function describeSize(s: PartSpec, u: Units): string {
-  if (s.kit != null) return KIT[s.kit].blurb;
+  if (s.kit != null) return engineInfo() ? KIT[kindOf(s.kit)].blurb(engineInfo()!) : '';
   const [a, b, c] = s.dims;
   const L = (v: number) => fmtLenBare(v, u);
   const unit = u === 'in' ? 'in' : 'mm';

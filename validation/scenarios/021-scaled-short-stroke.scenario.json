@@ -1,0 +1,31 @@
+{
+  "name": "Oversquare single, 80 × 40 mm, 10.5 : 1, spark 28° BTDC: full throttle under load",
+  "kind": "scaled_single",
+  "reference": "A wide, short (oversquare) engine keeps its mean effective pressure, but its flame has further to go: it needs more spark advance for best torque, and indicated efficiency stays 0.28–0.40 with IMEP 8–12 bar and volumetric efficiency 0.75–0.95 at wide-open throttle (Heywood ch. 2, 9.3 and 12.6)",
+  "params": {
+    "layout": 0,
+    "bore": 0.08,
+    "stroke": 0.04,
+    "rod": 0.08,
+    "compression": 10.5,
+    "flywheel": 0.16,
+    "load_nm": 13.5,
+    "wall_k": 420.0,
+    "settle_s": 3.0,
+    "advance": 28.0
+  },
+  "tolerance": {
+    "imep_bar": [
+      8.0,
+      12.5
+    ],
+    "indicated_eff": [
+      0.28,
+      0.4
+    ],
+    "vol_eff": [
+      0.75,
+      0.98
+    ]
+  }
+}

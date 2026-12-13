@@ -1,0 +1,16 @@
+{
+  "name": "Bench single on its governor: speed with and without load",
+  "kind": "governor_droop",
+  "reference": "A proportional flyweight governor settles where speed = set × (1 − droop × plate opening), droop 8 % (small engines 5–10 %); a stable governor's 0.1 s mean speed wanders by a few percent at most (Woodward, Governing Fundamentals and Mechanical Governors)",
+  "params": {
+    "layout": 0,
+    "lever": 1.0,
+    "load_nm": 10.0,
+    "wall_k": 420.0,
+    "settle_s": 3.0
+  },
+  "tolerance": {
+    "speed_frac": 0.04,
+    "hunting_frac": 0.04
+  }
+}
