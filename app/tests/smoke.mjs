@@ -9,6 +9,9 @@ const { chromium } = createRequire(import.meta.url)('playwright');
 
 const URL = process.env.APP_URL ?? 'http://localhost:4173/';
 const SHOTS = process.env.SHOT_DIR ?? 'tests/screenshots';
+// Screenshots of a running engine under software WebGL can take 20-40 s on a
+// shared CI runner; give them room rather than fail on a slow machine.
+const SHOT_MS = 120_000;
 const fail = (m) => { console.error('FAIL:', m); process.exitCode = 1; };
 
 const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
@@ -57,7 +60,7 @@ await page.mouse.move(before.x, before.y);
 await page.mouse.down();
 for (let i = 1; i <= 20; i++) { await page.mouse.move(before.x + i * 6, before.y - i * 2); await page.waitForTimeout(30); }
 await page.waitForTimeout(400);
-await page.screenshot({ path: `${SHOTS}/grab.png` });
+await page.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/grab.png` });
 await page.mouse.up();
 await page.waitForTimeout(1500);
 const after = await page.evaluate((src) => window.__oe.kernel.snap.bodies.get(eval(src)().kid).p, `(${grabbed})`);
@@ -83,7 +86,7 @@ console.log(`after cranking: ${run.rpm.toFixed(0)} rpm, last cycle ${run.fired ?
 if (!(run.rpm > 1000 && run.fired)) fail('the engine did not start and run on its own');
 await page.evaluate(() => window.__oe.view.lookAtEngine());
 await page.waitForTimeout(1200);
-await page.screenshot({ path: `${SHOTS}/engine.png` });
+await page.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/engine.png` });
 
 // Design a V-twin: the stand takes the old engine apart and lays out the new kit; build it
 // from that kit and run it. Both cylinders must fire.
@@ -102,7 +105,7 @@ const twin = await page.evaluate(async () => {
 console.log(`V-twin designed: ${twin.why ?? 'ok'}, ${twin.cylinders} cylinders, ${twin.kit} of ${twin.codes} kit parts on the bench, one of each: ${twin.once}`);
 if (twin.why || twin.cylinders !== 2 || twin.kit !== twin.codes || !twin.once) fail('the designer did not lay out one V-twin kit');
 await page.waitForTimeout(1500);
-await page.screenshot({ path: `${SHOTS}/twin-kit.png` });
+await page.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/twin-kit.png` });
 const fittedTwin = await page.evaluate(async () => {
   const oe = window.__oe;
   for (const c of oe.engine.engineInfo().codes) {
@@ -136,11 +139,11 @@ console.log(`V-twin after cranking: ${runTwin.rpm.toFixed(0)} rpm, cylinders fir
 if (!(runTwin.rpm > 1000 && runTwin.fired.every(Boolean))) fail('the V-twin did not start and run on both cylinders');
 await page.evaluate(() => window.__oe.view.lookAtEngine());
 await page.waitForTimeout(1200);
-await page.screenshot({ path: `${SHOTS}/twin.png` });
+await page.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/twin.png` });
 
 // Undo the dropped ball, then check the inspector shows a selected part.
 await page.keyboard.press('Escape');
-await page.screenshot({ path: `${SHOTS}/bench.png` });
+await page.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/bench.png` });
 const speed = await page.evaluate(() => window.__oe.kernel.snap.speed);
 console.log(`sim speed ${speed.toFixed(2)}x, kernel ${(await page.evaluate(() => window.__oe.kernel.snap.stepsPerSec / 1000)).toFixed(1)}k steps/s`);
 
@@ -181,13 +184,13 @@ phone.on('pageerror', (e) => errors.push(String(e)));
 await phone.goto(URL, { waitUntil: 'domcontentloaded' });
 await phone.waitForFunction(() => window.__oe?.store.getState().ready, null, { timeout: 90000 });
 await phone.waitForTimeout(1500);
-await phone.screenshot({ path: `${SHOTS}/phone.png` });
+await phone.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/phone.png` });
 await phone.getByRole('button', { name: 'Parts', exact: true }).click();
 await phone.waitForTimeout(300);
-await phone.screenshot({ path: `${SHOTS}/phone-parts.png` });
+await phone.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/phone-parts.png` });
 await phone.locator('.sheet-tabs').getByRole('button', { name: 'Engine' }).click();
 await phone.waitForTimeout(300);
-await phone.screenshot({ path: `${SHOTS}/phone-engine.png` });
+await phone.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/phone-engine.png` });
 const overflow = await phone.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
 if (overflow) fail('page scrolls sideways on a phone');
 
@@ -250,10 +253,14 @@ else {
   }
 }
 await own.evaluate(() => window.__oe.store.setState({ panel: 'engine' }));
-await own.getByRole('button', { name: 'Dyno', exact: true }).first().click();
-await own.getByRole('button', { name: 'Run a power curve' }).first().click();
-await own.waitForSelector('.dyno-verdict', { timeout: 60000 });
-await own.screenshot({ path: `${SHOTS}/own-engine.png` });
+// Dispatched rather than clicked: with an engine running, Playwright's wait
+// after a click can outlast a slow runner's busy main thread.
+await own.getByRole('button', { name: 'Dyno', exact: true }).first().dispatchEvent('click');
+await own.getByRole('button', { name: 'Run a power curve' }).first().dispatchEvent('click');
+// Eight full-throttle points; the worker runs them faster than real time, but
+// a shared runner can take a few minutes.
+await own.waitForSelector('.dyno-verdict', { timeout: 240_000 });
+await own.screenshot({ timeout: SHOT_MS, path: `${SHOTS}/own-engine.png` });
 await ctx.close();
 
 if (errors.length) fail('console errors:\n' + errors.join('\n'));

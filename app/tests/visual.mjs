@@ -68,7 +68,7 @@ async function fitAll() {
 let failed = 0;
 async function check(name) {
   const file = path.join(BASE, `${name}.png`);
-  const buf = await page.getByLabel('Workbench 3D view').screenshot();
+  const buf = await page.getByLabel('Workbench 3D view').screenshot({ timeout: 120_000 });
   if (UPDATE || !fs.existsSync(file)) {
     fs.writeFileSync(file, buf);
     console.log(`${name}: baseline ${UPDATE ? 'updated' : 'written'}`);
