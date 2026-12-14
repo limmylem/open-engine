@@ -1,0 +1,13 @@
+{
+  "name": "Part Studio mesh: L-bracket pendulum on a hinge, 30° swing",
+  "kind": "mesh_pendulum",
+  "reference": "Physical pendulum T = 4·√(I/(m·g·d))·K(sin(θ0/2)), with I and the centre of mass from the mesh",
+  "params": {
+    "h": 0.0005,
+    "amplitude_deg": 30,
+    "periods": 6
+  },
+  "tolerance": {
+    "period_rel": 0.003
+  }
+}

@@ -1,7 +1,7 @@
 // Main-thread handle on the simulation worker.
 
 import KernelWorker from './worker?worker&inline';
-import { SNAP_HEADER, SNAP_STRIDE, type Bench, type FromWorker, type KernelCall, type Pose, type ToWorker } from './protocol';
+import { JOINT_STRIDE, SNAP_HEADER, SNAP_STRIDE, type Bench, type FromWorker, type KernelCall, type Pose, type ToWorker } from './protocol';
 
 export interface BodyState {
   id: number;
@@ -23,7 +23,29 @@ export interface Snapshot {
   bodies: Map<number, BodyState>;
   /** The engine on the bench: fitted parts and live readings (see engine/state.ts). */
   asm: number[];
+  /** The player's joints by id. */
+  joints: Map<number, JointState>;
 }
+
+export interface JointState {
+  id: number;
+  /** 0 rigid, 1 revolute, 2 slider */
+  kind: number;
+  a: number;
+  b: number;
+  /** Angle (rad, unwrapped) or travel (m) since the joint was made. */
+  value: number;
+  rate: number;
+  force: number;
+  drive: number;
+  loss: number;
+  work: number;
+}
+
+/** Mass properties of a Part Studio mesh: [volume m³, mass kg, centre of mass x, y, z (design
+ *  frame), principal moments ×3 kg·m², principal frame quaternion x, y, z, w (body → design),
+ *  Ixx, Iyy, Izz, Ixy, Iyz, Ixz about the centre of mass in the design frame]. */
+export type MeshMass = number[];
 
 /** [volume m³, mass kg, Ixx, Iyy, Izz kg·m², centre of mass x, y, z in the design frame] */
 export type MassProps = number[];
@@ -34,7 +56,7 @@ export class KernelClient {
   readonly worker: Worker;
   bench: Bench | null = null;
   wasmBytes = 0;
-  snap: Snapshot = { time: 0, kinetic: 0, potential: 0, speed: 1, stepsPerSec: 0, bodies: new Map(), asm: [] };
+  snap: Snapshot = { time: 0, kinetic: 0, potential: 0, speed: 1, stepsPerSec: 0, bodies: new Map(), asm: [], joints: new Map() };
   /** Each cylinder's last full cycle: pressure (Pa) then volume (m³), 720 each; empty while it has no gas. */
   trace: number[][] = [];
   private req = 1;
@@ -82,7 +104,13 @@ export class KernelClient {
             mass: d[o + 15],
           });
         }
-        this.snap = { time: d[1], kinetic: d[2], potential: d[3], speed: m.speed, stepsPerSec: m.stepsPerSec, bodies, asm: m.asm };
+        const joints = new Map<number, JointState>();
+        const j = m.joints;
+        for (let i = 0; i < (j[0] ?? 0); i++) {
+          const o = 1 + i * JOINT_STRIDE;
+          joints.set(j[o], { id: j[o], kind: j[o + 1], a: j[o + 2], b: j[o + 3], value: j[o + 4], rate: j[o + 5], force: j[o + 6], drive: j[o + 7], loss: j[o + 8], work: j[o + 9] });
+        }
+        this.snap = { time: d[1], kinetic: d[2], potential: d[3], speed: m.speed, stepsPerSec: m.stepsPerSec, bodies, asm: m.asm, joints };
         if (m.trace) this.trace = m.trace;
         this.send({ t: 'recycle', buf: m.buf }, [m.buf]);
         break;
@@ -123,6 +151,24 @@ export class KernelClient {
     return new Promise((res) => {
       this.pending.set(req, (m) => m.t === 'mass' && res(m.mass));
       this.send({ t: 'mass', req, kind, params, density });
+    });
+  }
+
+  /** Add a Part Studio part (mesh in metres). Its `mass` is a MeshMass. */
+  addMesh(verts: Float64Array, tris: Uint32Array, density: number, surface: [number, number, number, number], pose: Pose, bodyPose: boolean, vel?: [number, number, number, number, number, number]): Promise<{ id: number; mass: MeshMass | null }> {
+    const req = this.req++;
+    return new Promise((res) => {
+      this.pending.set(req, (m) => m.t === 'added' && res({ id: m.id, mass: m.mass }));
+      // Copies, so the caller's cached mesh stays usable.
+      this.send({ t: 'addMesh', req, verts: verts.slice(), tris: tris.slice(), density, surface, pose, bodyPose, vel });
+    });
+  }
+
+  meshMass(verts: Float64Array, tris: Uint32Array, density: number): Promise<MeshMass | null> {
+    const req = this.req++;
+    return new Promise((res) => {
+      this.pending.set(req, (m) => m.t === 'mass' && res(m.mass));
+      this.send({ t: 'meshMass', req, verts: verts.slice(), tris: tris.slice(), density });
     });
   }
 

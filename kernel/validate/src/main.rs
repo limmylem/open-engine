@@ -210,6 +210,7 @@ fn main() {
             "free_spin" => free_spin(&s.params, &s.tolerance),
             "bounce" => bounce(&s.params, &s.tolerance),
             "pendulum" => mechanisms::pendulum(&s.params, &s.tolerance),
+            "mesh_pendulum" => mechanisms::mesh_pendulum(&s.params, &s.tolerance),
             "slider_incline" => mechanisms::slider_incline(&s.params, &s.tolerance),
             "slider_crank" => mechanisms::slider_crank(&s.params, &s.tolerance),
             "motor_and_coast" => mechanisms::motor_and_coast(&s.params, &s.tolerance),

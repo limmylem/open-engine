@@ -325,3 +325,78 @@ input.search {
 @media (max-width: 760px) {
   .toolpad { top: 8px; right: 8px; }
 }
+
+/* Part Studio */
+.studio {
+  position: fixed; inset: 0; z-index: 40; background: var(--bg);
+  display: grid; grid-template-rows: auto minmax(0, 1fr);
+}
+.studio-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.studio-top h2 { margin-right: 8px; }
+.studio-top .grow { flex: 1; }
+.ps-name { width: 220px; font-weight: 600; }
+.studio-body { display: grid; grid-template-columns: 270px minmax(0, 1fr) 300px; min-height: 0; }
+.ps-timeline, .ps-props { overflow: auto; background: var(--panel); padding: 12px 14px; }
+.ps-timeline { border-right: 1px solid var(--line); }
+.ps-props { border-left: 1px solid var(--line); }
+.ps-timeline h3:first-child, .ps-pane h3:first-child { margin-top: 0; }
+.ps-add { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 10px; }
+.ps-features { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.ps-features li { display: flex; align-items: center; gap: 2px; border-radius: 8px; }
+.ps-features li.on { background: var(--hover); }
+.ps-features li.off .ps-fn { opacity: 0.5; }
+.ps-features li.bad small { color: var(--accent); }
+.ps-f { flex: 1; justify-content: flex-start; text-align: left; border-color: transparent; background: transparent; padding: 6px 8px; min-height: 48px; }
+.ps-fn { display: grid; line-height: 1.2; }
+.ps-fn small { color: var(--muted); font-size: 13px; }
+.ps-ico {
+  width: 28px; height: 28px; flex: none; border-radius: 6px; display: grid; place-items: center;
+  font: 700 15px var(--head); color: #fff; background: #2f72c4;
+}
+.ps-ico.k-revolve { background: #7a4fb8; }
+.ps-ico.k-pattern { background: #2f8a5a; }
+.ps-ico.k-mirror { background: #b8742f; }
+.ps-move { display: flex; }
+.ps-move button { min-height: 32px; padding: 0 6px; }
+.ps-facts { margin-top: 18px; border-top: 1px solid var(--line); }
+.ps-view { position: relative; min-height: 0; overflow: hidden; }
+.ps-gl, .ps-gl canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+.ps-bar {
+  position: absolute; top: 10px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  justify-content: center; padding: 6px; border-radius: 10px; background: var(--overlay); border: 1px solid var(--line);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.12); max-width: calc(100% - 20px);
+}
+.ps-bar .sep { width: 1px; align-self: stretch; background: var(--line); margin: 0 4px; }
+.ps-status {
+  position: absolute; left: 10px; bottom: 10px; display: flex; gap: 12px; align-items: baseline; padding: 6px 10px; border-radius: 8px;
+  background: var(--overlay); font-size: 14px; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.ps-pane .form { margin-bottom: 8px; }
+.ps-plane { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; }
+.ps-of { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; display: grid; gap: 2px; }
+.ps-of legend { font-size: 14px; color: var(--muted); padding: 0 4px; }
+.ps-shapes { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.ps-shapes button { min-height: 34px; }
+.ps-pts { display: grid; gap: 6px; }
+.ps-pt { display: grid; grid-template-columns: 18px 1fr 1fr auto; gap: 6px; align-items: end; }
+.ps-pt .dim label { font-size: 12px; }
+.ps-steps { padding-left: 20px; display: grid; gap: 8px; }
+.tick { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; cursor: pointer; min-height: 32px; }
+.tick input { min-height: 0; width: 18px; height: 18px; }
+.panel-head.sub { margin-top: 18px; }
+.panel-head.sub h3 { margin: 0; }
+.drawer.mine li { display: flex; gap: 2px; }
+.drawer.mine li > button:first-child { flex: 1; }
+.drawer.mine .ghost { min-width: 40px; padding: 0 8px; }
+.studio-btn { font-weight: 600; }
+@media (max-width: 1100px) {
+  .studio-body { grid-template-columns: 230px minmax(0, 1fr) 260px; }
+}
+@media (max-width: 820px) {
+  .studio { overflow: auto; }
+  .studio-body { grid-template-columns: 1fr; grid-template-rows: 60vh auto auto; }
+  .ps-view { grid-row: 1; }
+  .ps-timeline { grid-row: 2; border-right: 0; border-top: 1px solid var(--line); }
+  .ps-props { grid-row: 3; border-left: 0; border-top: 1px solid var(--line); }
+  .ps-name { width: 150px; }
+}

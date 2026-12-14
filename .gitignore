@@ -5,6 +5,7 @@
 node_modules/
 /app/dist/
 /app/src/kernel/wasm-bytes.ts
+/app/src/studio/manifold-bytes.ts
 
 # Validation output
 /validation/report.md

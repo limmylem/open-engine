@@ -4,7 +4,7 @@
 //! results read straight out of linear memory as Float64Array views.
 
 use fo_mech::assembly::{p0, Assembly, Part, Slot, CODES, ERR_NO_SUCH_PART, TANK_KG};
-use fo_mech::{bench, Design, Grab, Layout, PartShape, Rotation, Surface, Vector, World};
+use fo_mech::{bench, Design, Grab, JointKind, Layout, MeshInfo, Motor, PartShape, Rotation, Surface, Vector, World};
 use std::f64::consts::PI;
 
 struct State {
@@ -12,6 +12,10 @@ struct State {
     snap: Vec<f64>,
     scratch: [f64; 16],
     out: Vec<f64>,
+    /// Input buffer the app fills before a call that takes a list (a mesh).
+    inp: Vec<f64>,
+    /// Joints the player made between parts (not the engine's own).
+    user_joints: Vec<u32>,
     asm: Option<Assembly>,
 }
 
@@ -34,7 +38,7 @@ pub extern "C" fn fo_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn fo_init(h: f64) {
-    let s = State { world: World::with_bench(h), snap: Vec::with_capacity(1024), scratch: [0.0; 16], out: Vec::with_capacity(2048), asm: None };
+    let s = State { world: World::with_bench(h), snap: Vec::with_capacity(1024), scratch: [0.0; 16], out: Vec::with_capacity(2048), inp: Vec::new(), user_joints: Vec::new(), asm: None };
     unsafe {
         *std::ptr::addr_of_mut!(STATE) = Some(s);
     }
@@ -201,6 +205,176 @@ pub extern "C" fn fo_snapshot() -> *const f64 {
 #[no_mangle]
 pub extern "C" fn fo_snapshot_len() -> u32 {
     st().snap.len() as u32
+}
+
+// ---------- parts from the Part Studio, and joints between parts ----------
+
+/// Make room for `n` input values and return where the app writes them.
+#[no_mangle]
+pub extern "C" fn fo_in(n: u32) -> *mut f64 {
+    let s = st();
+    s.inp.clear();
+    s.inp.resize(n as usize, 0.0);
+    s.inp.as_mut_ptr()
+}
+
+/// The mesh in the input buffer: `nv` vertices (x, y, z) then `nt` triangles (three vertex indices).
+type Mesh = (Vec<[f64; 3]>, Vec<[u32; 3]>);
+
+fn input_mesh(nv: u32, nt: u32) -> Option<Mesh> {
+    let inp = &st().inp;
+    let (nv, nt) = (nv as usize, nt as usize);
+    if inp.len() < 3 * (nv + nt) {
+        return None;
+    }
+    let v = inp[..3 * nv].chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let t = inp[3 * nv..3 * (nv + nt)].chunks_exact(3).map(|c| [c[0] as u32, c[1] as u32, c[2] as u32]).collect();
+    Some((v, t))
+}
+
+/// [volume m³, mass kg, centre of mass x, y, z (design frame), principal moments ×3 kg·m²,
+///  principal frame quaternion x, y, z, w (body frame → design frame), Ixx, Iyy, Izz, Ixy, Iyz, Ixz]
+fn mesh_out(i: &MeshInfo) -> *const f64 {
+    let (m, q, t) = (i.moments, i.principal, i.mp.inertia);
+    put(&[
+        i.mp.volume, i.mp.mass, i.mp.com[0], i.mp.com[1], i.mp.com[2], m.x, m.y, m.z, q.x, q.y, q.z, q.w, t[0], t[1], t[2], t[3],
+        t[4], t[5],
+    ])
+}
+
+/// Mass properties of the mesh in the input buffer (see `mesh_out`); empty if it is not a closed solid.
+#[no_mangle]
+pub extern "C" fn fo_mesh_mass(nv: u32, nt: u32, density: f64) -> *const f64 {
+    match input_mesh(nv, nt).and_then(|(v, t)| MeshInfo::of(&v, &t, density)) {
+        Some(i) => mesh_out(&i),
+        None => put(&[]),
+    }
+}
+
+/// Add the mesh in the input buffer as a part. The pose (px, py, pz, q) is its design frame's,
+/// or with `body_pose` set the body's own (centre of mass, principal axes: what snapshots
+/// report, so a part can be put back exactly where a snapshot saw it).
+/// Returns the body id (0 if refused); `fo_out` then holds its mass properties (see `mesh_out`).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fo_add_mesh(
+    nv: u32, nt: u32, density: f64, mu_s: f64, mu_d: f64, restitution: f64, rolling: f64,
+    px: f64, py: f64, pz: f64, qx: f64, qy: f64, qz: f64, qw: f64, body_pose: u32,
+) -> u32 {
+    let Some((v, t)) = input_mesh(nv, nt) else { return 0 };
+    let surface = Surface { mu_static: mu_s, mu_dynamic: mu_d, restitution, rolling };
+    let mut q = Rotation::from_xyzw(qx, qy, qz, qw).normalize();
+    let mut x = Vector::new(px, py, pz);
+    if body_pose != 0 {
+        let Some(i) = MeshInfo::of(&v, &t, density) else {
+            put(&[]);
+            return 0;
+        };
+        q = (q * i.principal.conjugate()).normalize();
+        x -= q * Vector::from(i.mp.com);
+    }
+    match st().world.add_mesh(&v, &t, density, surface, x, q) {
+        Some((id, info)) => {
+            mesh_out(&info);
+            id
+        }
+        None => {
+            put(&[]);
+            0
+        }
+    }
+}
+
+/// The last list a call left (for calls that return an id and a list).
+#[no_mangle]
+pub extern "C" fn fo_out() -> *const f64 {
+    st().out.as_ptr()
+}
+
+/// Bodies sharing a non-zero group never collide with each other (the parts of one assembly).
+#[no_mangle]
+pub extern "C" fn fo_set_group(id: u32, group: u32) {
+    st().world.set_group(id, group);
+}
+
+/// Join parts `a` and `b` (0 = the bench) where they are now: 0 rigid, 1 revolute (hinge),
+/// 2 slider; through world point p along world axis a. Returns the joint id, or 0.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn fo_joint_add(kind: u32, a: u32, b: u32, px: f64, py: f64, pz: f64, ax: f64, ay: f64, az: f64) -> u32 {
+    let Some(k) = JointKind::from_code(kind) else { return 0 };
+    let s = st();
+    if [px, py, pz, ax, ay, az].iter().any(|v| !v.is_finite()) || (a != 0 && s.world.body(a).is_none()) || (b != 0 && s.world.body(b).is_none()) {
+        return 0;
+    }
+    let id = s.world.add_joint(k, a, b, Vector::new(px, py, pz), Vector::new(ax, ay, az));
+    if id != 0 {
+        s.user_joints.push(id);
+    }
+    id
+}
+
+#[no_mangle]
+pub extern "C" fn fo_joint_remove(id: u32) -> u32 {
+    let s = st();
+    if !s.user_joints.contains(&id) {
+        return 0;
+    }
+    s.user_joints.retain(|&j| j != id);
+    s.world.remove_joint(id) as u32
+}
+
+/// Joint settings: 0 motor speed (rad/s or m/s), 1 motor's largest torque or force (0 = no
+/// motor), 2 motor one-way (0/1), 3 friction (N·m or N), 4 damping, 5 brake, 6 slider travel
+/// low and 7 high (m from where it was made; both NaN = no limits).
+#[no_mangle]
+pub extern "C" fn fo_joint_set(id: u32, key: u32, value: f64) {
+    let s = st();
+    if !s.user_joints.contains(&id) {
+        return;
+    }
+    let Some(j) = s.world.joint_mut(id) else { return };
+    let mut m = j.motor.unwrap_or(Motor { speed: 0.0, max: 0.0, one_way: false });
+    match key {
+        0..=2 if !value.is_finite() => return,
+        0 => m.speed = value,
+        1 => m.max = value.max(0.0),
+        2 => m.one_way = value != 0.0,
+        3 if value.is_finite() => j.friction = value.max(0.0),
+        4 if value.is_finite() => j.damping = value.max(0.0),
+        5 if value.is_finite() => j.brake = value.max(0.0),
+        6 | 7 => {
+            let (lo, hi) = j.limits.unwrap_or((f64::NEG_INFINITY, f64::INFINITY));
+            let (lo, hi) = if key == 6 { (value, hi) } else { (lo, value) };
+            j.limits = match (lo.is_finite(), hi.is_finite()) {
+                (false, false) => None,
+                _ => Some((if lo.is_finite() { lo } else { f64::NEG_INFINITY }, if hi.is_finite() { hi } else { f64::INFINITY })),
+            };
+        }
+        _ => return,
+    }
+    if key <= 2 {
+        j.motor = (m.max > 0.0).then_some(m);
+    }
+    s.world.wake_joint(id);
+}
+
+/// Values per joint in `fo_joints`.
+pub const JOINT_STRIDE: usize = 10;
+
+/// The player's joints: [count, then per joint: id, kind, a, b, value (rad or m), rate,
+/// reaction force N, motor torque or force, friction torque or force, motor work J].
+#[no_mangle]
+pub extern "C" fn fo_joints() -> *const f64 {
+    let s = st();
+    let w = &s.world;
+    s.user_joints.retain(|&id| w.joint(id).is_some());
+    let mut v = vec![s.user_joints.len() as f64];
+    for &id in &s.user_joints {
+        let j = w.joint(id).unwrap();
+        v.extend_from_slice(&[id as f64, j.kind.code() as f64, j.a as f64, j.b as f64, j.value, j.rate, j.force, j.drive, j.loss, j.drive_work]);
+    }
+    put(&v)
 }
 
 // ---------- the engine on the bench ----------

@@ -11,6 +11,8 @@ import { extent, kernelCode, kernelDensity, kernelParams, kitExtent, kitSpec, ma
 import type { Bench3D, SnapHint, Tool } from './scene/bench3d';
 import type { CamState } from './scene/camera';
 import { disposeObject, partMesh } from './scene/parts';
+import { compile, setMass, sizeOf } from './studio/library';
+import type { PartDesign } from './studio/model';
 
 export interface PartRec {
   uid: number;
@@ -63,6 +65,8 @@ export interface State {
   snap: boolean;
   /** The bench lamp: on or off, and how bright (1 = full). */
   lamp: { on: boolean; power: number };
+  /** Designs saved from the Part Studio. */
+  myParts: PartDesign[];
 }
 
 export const useStore = create<State>(() => ({
@@ -89,6 +93,7 @@ export const useStore = create<State>(() => ({
   tool: 'hand',
   snap: false,
   lamp: { on: true, power: 1 },
+  myParts: [],
 }));
 
 const set = useStore.setState;
@@ -130,11 +135,24 @@ function dropPose(spec: PartSpec): Pose {
   return { p: [c.x + jitter(), y, c.z + jitter()], q: [q.x, q.y, q.z, q.w] };
 }
 
-/** A kernel body for a spec: stock from its shape and material, a kit part from its code. */
-function body(spec: PartSpec, pose: Pose, vel?: [number, number, number, number, number, number]) {
+/** A kernel body for a spec: stock from its shape and material, a kit part from its code, a
+ *  Part Studio part from its built mesh (posed by its body frame, as snapshots report it). */
+async function body(spec: PartSpec, pose: Pose, vel?: [number, number, number, number, number, number]): Promise<{ id: number; mass: MassProps | null }> {
+  if (spec.design) {
+    const c = await compile(spec.design);
+    const r = await kernel.addMesh(c.verts, c.tris, materialByKey(spec.material).density, surface(spec), pose, true, vel);
+    if (r.id && r.mass) setMass(c, r.mass);
+    return { id: r.id, mass: c.mass };
+  }
   return spec.kit != null
     ? kernel.addKit(spec.kit, surface(spec), pose, vel)
     : kernel.add(kernelCode(spec), kernelParams(spec), kernelDensity(spec), surface(spec), pose, vel);
+}
+
+/** The spec of a Part Studio part (it carries its design). */
+export async function designSpec(d: PartDesign): Promise<PartSpec> {
+  const c = await compile(d);
+  return { name: d.name, kind: 2, dims: sizeOf(c.built), material: d.material, design: structuredClone(d) };
 }
 
 async function spawn(uid: number, spec: PartSpec, pose: Pose, vel?: [number, number, number, number, number, number]) {
@@ -636,6 +654,8 @@ export interface Saved {
   tutorial?: number | null;
   snap?: boolean;
   lamp?: { on: boolean; power: number };
+  /** Designs saved from the Part Studio (the cabinet's “My parts”). */
+  myParts?: PartDesign[];
 }
 
 export function saveState(): Saved {
@@ -653,11 +673,13 @@ export function saveState(): Saved {
     tutorial: s.tutorial,
     snap: s.snap || undefined,
     lamp: s.lamp.on && s.lamp.power === 1 ? undefined : s.lamp,
+    myParts: s.myParts.length ? s.myParts : undefined,
   };
 }
 
 export async function restore(d: Saved) {
   setUnits(d.units === 'in' ? 'in' : 'mm');
+  if (Array.isArray(d.myParts)) set({ myParts: d.myParts.filter((x) => x && typeof x.id === 'string' && Array.isArray(x.features)) });
   setGrid(d.grid !== false);
   setSnap(!!d.snap);
   if (d.lamp) setLamp(!!d.lamp.on, Math.min(1.5, Math.max(0.1, Number(d.lamp.power) || 1)));
@@ -669,6 +691,11 @@ export async function restore(d: Saved) {
   const fitted: { spec: PartSpec }[] = [];
   for (const p of d.parts ?? []) {
     if (specProblem(p.spec)) continue;
+    if (p.spec.design) {
+      // A Part Studio part is rebuilt from its design; one that no longer builds is left out.
+      await spawn(nextUid++, p.spec, p.pose).catch((e) => set({ note: e instanceof Error ? e.message : String(e) }));
+      continue;
+    }
     if (p.fitted && p.spec.kit != null) {
       fitted.push(p);
       continue;

@@ -8,6 +8,9 @@ import {
   removeSelected, restore, select, setControl, setCutaway, setDesign, setGrid, setLamp, setRun, setSnap, setTool, setUnits, snapHint, socketPose, stepOnce, tipSelected, turnable,
   turnSelected, undo, unfitPart, unfitProblem, useStore, viewRef, type Saved,
 } from '../store';
+import { Studio } from '../studio/Studio';
+import { deleteDesign, openStudio, useStudio } from '../studio/state';
+import { designSpec } from '../store';
 import { Designer } from './Designer';
 import { EnginePanel, engineSummary, useTick } from './EnginePanel';
 import { PartIcon } from './PartIcon';
@@ -71,6 +74,7 @@ export function App({ boot }: { boot: Saved | null }) {
       if (e.key === 's' || e.key === 'S') setControl(CONTROL.starter, 0);
     };
     const onKey = (e: KeyboardEvent) => {
+      if (useStudio.getState().open) return; // the Part Studio has its own keys
       const t = e.target as HTMLElement;
       if (t.closest('input, select, textarea')) return;
       if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) {
@@ -127,6 +131,7 @@ export function App({ boot }: { boot: Saved | null }) {
   }, []);
 
   const sel = s.parts.find((p) => p.uid === s.selected) ?? null;
+  const studioOpen = useStudio((x) => x.open);
 
   return (
     <div className="app">
@@ -185,6 +190,7 @@ export function App({ boot }: { boot: Saved | null }) {
         </aside>
       </main>
       {s.help && <Help />}
+      {studioOpen && <Studio />}
     </div>
   );
 }
@@ -200,7 +206,7 @@ function TopBar() {
     <header className="top">
       <div className="brand">
         <h1>Open Engine</h1>
-        <span>Sprint 3 · design an engine</span>
+        <span>Sprint 4 · design any part</span>
       </div>
       <div className="transport" role="group" aria-label="Simulation">
         <button className="primary" onClick={() => setRun(!s.paused)} aria-label={s.paused ? 'Run simulation' : 'Pause simulation'} title="Space">
@@ -222,6 +228,7 @@ function TopBar() {
         </div>
       </div>
       <div className="tools">
+        <button className="studio-btn" onClick={() => void openStudio()} disabled={!s.ready} title="Design your own parts">Part Studio</button>
         <button onClick={undo} disabled={!s.past.length} aria-label="Undo" title="Undo (Ctrl+Z)"><Icon stroke d="M9 14L4 9l5-5M4 9h10.5a5.5 5.5 0 010 11H11" /></button>
         <button onClick={redo} disabled={!s.future.length} aria-label="Redo" title="Redo (Ctrl+Shift+Z)"><Icon stroke d="M15 14l5-5-5-5M20 9H9.5a5.5 5.5 0 000 11H13" /></button>
         <div className="seg" role="group" aria-label="Units">
@@ -291,6 +298,7 @@ function Cabinet() {
         <button className="ghost" onClick={clearBench} disabled={!s.parts.length}>Clear bench</button>
       </div>
       <EngineKit />
+      <MyParts />
       <h3>Stock</h3>
       <p className="muted small">Click a part to drop it on the bench where you are looking.</p>
       <label className="vh" htmlFor="stock-search">Search stock</label>
@@ -356,6 +364,43 @@ function Cabinet() {
   );
 }
 
+/** Parts designed in the Part Studio. */
+function MyParts() {
+  const s = useStore();
+  const place = async (i: number) => {
+    const d = s.myParts[i];
+    try {
+      await addPart(await designSpec(d));
+      useStore.setState({ sheet: null });
+    } catch (e) {
+      useStore.setState({ note: e instanceof Error ? e.message : String(e) });
+    }
+  };
+  return (
+    <>
+      <div className="panel-head sub">
+        <h3>My parts</h3>
+        <button onClick={() => void openStudio()} disabled={!s.ready}>New part</button>
+      </div>
+      {!s.myParts.length && <p className="muted small">Design any part in the Part Studio: sketch it, extrude or revolve it, cut holes and patterns. It weighs what its solid and material weigh.</p>}
+      <ul className="drawer mine">
+        {s.myParts.map((d, i) => (
+          <li key={d.id}>
+            <button onClick={() => void place(i)} disabled={!s.ready} title="Drop it on the bench">
+              <span className="pi">
+                <b>{d.name}</b>
+                <span>{materialByKey(d.material).name} · {d.features.length} feature{d.features.length === 1 ? '' : 's'}</span>
+              </span>
+            </button>
+            <button className="ghost" onClick={() => void openStudio(d)} aria-label={`Edit ${d.name}`}>Edit</button>
+            <button className="ghost danger" onClick={() => deleteDesign(d.id)} aria-label={`Delete ${d.name}`}>×</button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
 function EmptyInspector() {
   return (
     <div className="panel">
@@ -397,7 +442,7 @@ function Inspector({ uid }: { uid: number }) {
         <div><dt>Volume</dt><dd>{u === 'in' ? `${(vol / 1.6387064e-5).toFixed(3)} in³` : `${(vol * 1e6).toFixed(2)} cm³`}</dd></div>
         <div><dt>Density</dt><dd>{u === 'in' ? `${(m.density * 3.6127292e-5).toFixed(4)} lb/in³` : `${m.density} kg/m³`}</dd></div>
         {rec.mass && (
-          <div className="wide"><dt>Inertia about the centre of mass ({inertiaUnit})</dt>
+          <div className="wide"><dt>{rec.spec.design ? 'Principal inertia' : 'Inertia about the centre of mass'} ({inertiaUnit})</dt>
             <dd className="trip"><span>x {fmtI(rec.mass[2])}</span><span>y {fmtI(rec.mass[3])}</span><span>z {fmtI(rec.mass[4])}</span></dd>
           </div>
         )}
@@ -416,6 +461,11 @@ function Inspector({ uid }: { uid: number }) {
         <button onClick={() => turnSelected(-15)} title="Shift+R">Turn back</button>
         <button onClick={tipSelected} title="T">Tip over</button>
       </div>
+      {rec.spec.design && (
+        <div className="row">
+          <button onClick={() => void openStudio(rec.spec.design)}>Edit in Part Studio</button>
+        </div>
+      )}
       <div className="row">
         <button onClick={focusSelected} title="F">Focus</button>
         <button onClick={() => void duplicateSelected()} title="Ctrl+D">Duplicate</button>

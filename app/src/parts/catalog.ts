@@ -1,6 +1,7 @@
 // Stock materials and parts, and the engine kit's parts.
 // Sizes are SI metres internally; the UI shows mm or inches.
 import { KIT, engineInfo, kindOf, partName } from '../engine/kit';
+import type { PartDesign } from '../studio/model';
 
 export type ShapeKind = 0 | 1 | 2 | 3 | 4; // cylinder, tube, block, ball, hex (kernel codes)
 
@@ -58,6 +59,8 @@ export interface PartSpec {
   material: string;
   /** Engine kit part: its code (kind + 12 × cylinder, see engine/kit.ts). Its shape and mass come from the kernel. */
   kit?: number;
+  /** A part from the Part Studio: its whole design travels with it (`dims` is then its bounding box). */
+  design?: PartDesign;
 }
 
 /** The spec of an engine kit part. */
@@ -104,6 +107,7 @@ export function kernelParams(s: PartSpec): [number, number, number] {
 /** Plain-language check before anything reaches the kernel. */
 export function specProblem(s: PartSpec): string | null {
   if (s.kit != null) return engineInfo()?.slots[s.kit] ? null : 'Not a part of this engine’s kit.';
+  if (s.design) return s.design.features.some((f) => !f.off) ? null : 'This part has no features yet.';
   const def = SHAPES.find((d) => d.kind === s.kind)!;
   for (let i = 0; i < 3; i++) {
     if (!def.dims[i]) continue;

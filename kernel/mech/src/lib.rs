@@ -18,6 +18,6 @@ pub use fo_thermo;
 pub use design::{CylFrame, Design, Layout};
 pub use engine::{Engine, EngineSpec};
 pub use joint::{Joint, JointKind, Motor};
-pub use mass::{crank_dims, mesh_mass_props, piston_dims, rod_dims, MassProps, PartShape};
+pub use mass::{crank_dims, mesh_mass_props, piston_dims, principal_axes, quat_from_matrix, rod_dims, MassProps, PartShape};
 pub use parry3d_f64::math::{Pose, Rotation, Vector};
-pub use world::{bench, Body, Grab, Surface, World, HAND_MAX_FORCE};
+pub use world::{bench, Body, Grab, MeshInfo, Surface, World, HAND_MAX_FORCE};

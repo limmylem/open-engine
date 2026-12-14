@@ -5,7 +5,7 @@
 //! 2. exact polyhedral integration of any closed triangle mesh
 //!    (D. Eberly, "Polyhedral Mass Properties (Revisited)", after Mirtich 1996).
 //!
-//! Custom CAD parts (Phase 13) will use route 2.
+//! Parts from the Part Studio use route 2 (`World::add_mesh`).
 
 use parry3d_f64::math::Vector;
 use parry3d_f64::shape::SharedShape;
@@ -584,6 +584,74 @@ pub fn mesh_mass_props(verts: &[[f64; 3]], tris: &[[u32; 3]], density: f64) -> M
         com: c,
         inertia: [ixx, iyy, izz, ixy, iyz, ixz].map(|v| v * density),
     }
+}
+
+/// Principal moments and axes of an inertia tensor given as [Ixx, Iyy, Izz, Ixy, Iyz, Ixz]
+/// (cyclic Jacobi rotations; exact to rounding, and well behaved when moments repeat, as
+/// they do for anything round). Returns the moments and a proper rotation matrix whose
+/// columns `axes[r][c]` (row r, column c) are the principal axes in the tensor's frame.
+pub fn principal_axes(i: [f64; 6]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut a = [[i[0], i[3], i[5]], [i[3], i[1], i[4]], [i[5], i[4], i[2]]];
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let scale = (i[0].abs() + i[1].abs() + i[2].abs()).max(1e-300);
+    for _ in 0..64 {
+        let off = a[0][1] * a[0][1] + a[0][2] * a[0][2] + a[1][2] * a[1][2];
+        if off <= (1e-30 * scale) * (1e-30 * scale) || off.sqrt() <= 1e-15 * scale {
+            break;
+        }
+        for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+            if a[p][q] == 0.0 {
+                continue;
+            }
+            let theta = (a[q][q] - a[p][p]) / (2.0 * a[p][q]);
+            let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+            let c = 1.0 / (t * t + 1.0).sqrt();
+            let s = t * c;
+            for row in a.iter_mut() {
+                let (kp, kq) = (row[p], row[q]);
+                row[p] = c * kp - s * kq;
+                row[q] = s * kp + c * kq;
+            }
+            let (rp, rq) = (a[p], a[q]);
+            for k in 0..3 {
+                a[p][k] = c * rp[k] - s * rq[k];
+                a[q][k] = s * rp[k] + c * rq[k];
+            }
+            for row in v.iter_mut() {
+                let (kp, kq) = (row[p], row[q]);
+                row[p] = c * kp - s * kq;
+                row[q] = s * kp + c * kq;
+            }
+        }
+    }
+    let det = v[0][0] * (v[1][1] * v[2][2] - v[1][2] * v[2][1]) - v[0][1] * (v[1][0] * v[2][2] - v[1][2] * v[2][0])
+        + v[0][2] * (v[1][0] * v[2][1] - v[1][1] * v[2][0]);
+    if det < 0.0 {
+        for row in v.iter_mut() {
+            row[2] = -row[2];
+        }
+    }
+    ([a[0][0], a[1][1], a[2][2]], v)
+}
+
+/// Unit quaternion [x, y, z, w] of a proper rotation matrix m[row][col] (Shepperd's method).
+pub fn quat_from_matrix(m: [[f64; 3]; 3]) -> [f64; 4] {
+    let tr = m[0][0] + m[1][1] + m[2][2];
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [(m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, 0.25 * s]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+        [0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s, (m[2][1] - m[1][2]) / s]
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+        [(m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s, (m[0][2] - m[2][0]) / s]
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+        [(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s]
+    };
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    q.map(|c| c / n)
 }
 
 #[cfg(test)]

@@ -16,7 +16,7 @@
 //! end-of-step velocities instead of recovering them from positions.
 
 use crate::joint::{Frame, Joint, JointKind, WORLD};
-use crate::mass::{MassProps, PartShape};
+use crate::mass::{mesh_mass_props, principal_axes, quat_from_matrix, MassProps, PartShape};
 use fo_core::Ambient;
 use parry3d_f64::math::{Pose, Rotation, Vector};
 use parry3d_f64::query::{ContactManifold, DefaultQueryDispatcher, PersistentQueryDispatcher};
@@ -53,11 +53,12 @@ impl Default for Surface {
 
 pub struct Body {
     pub id: u32,
+    /// The stock shape; `None` for the bench, fixtures and parts made from a mesh.
     pub shape: Option<PartShape>,
     pub collider: SharedShape,
     pub mass: f64,
     pub inv_mass: f64,
-    /// Principal inertia in the local frame (all stock shapes are symmetric).
+    /// Principal inertia in the local frame (the local axes are the principal axes).
     pub inertia: Vector,
     pub inv_inertia: Vector,
     pub x: Vector,
@@ -126,7 +127,7 @@ impl Body {
     }
 
     pub fn is_static(&self) -> bool {
-        self.shape.is_none()
+        self.inv_mass == 0.0
     }
 
     /// Acts as immovable this substep (static, or asleep).
@@ -229,6 +230,86 @@ pub struct Grab {
     pub body: u32,
     pub local: Vector,
     pub target: Vector,
+}
+
+/// Mass properties of a mesh part, and where its body frame sits in its design frame.
+#[derive(Clone, Copy, Debug)]
+pub struct MeshInfo {
+    /// Volume, mass, centre of mass and inertia tensor about it, in the design frame.
+    pub mp: MassProps,
+    /// Principal moments of inertia, kg·m².
+    pub moments: Vector,
+    /// Rotation from the body frame (principal axes) to the design frame.
+    pub principal: Rotation,
+}
+
+impl MeshInfo {
+    /// `None` unless the mesh is a valid closed solid with positive volume.
+    pub fn of(verts: &[[f64; 3]], tris: &[[u32; 3]], density: f64) -> Option<MeshInfo> {
+        if verts.len() < 4 || tris.len() < 4 || !(density.is_finite() && density > 0.0) {
+            return None;
+        }
+        if tris.iter().any(|t| t.iter().any(|&i| i as usize >= verts.len())) || verts.iter().flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
+        // Closed: every edge is walked once each way.
+        let mut edges = std::collections::HashMap::new();
+        for t in tris {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                *edges.entry((a.min(b), a.max(b))).or_insert(0i32) += if a < b { 1 } else { -1 };
+            }
+        }
+        if edges.values().any(|&n| n != 0) {
+            return None;
+        }
+        let mp = mesh_mass_props(verts, tris, density);
+        if !(mp.volume.is_finite() && mp.volume > 1e-12) {
+            return None;
+        }
+        let (m, axes) = principal_axes(mp.inertia);
+        if m.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
+            return None;
+        }
+        let [qx, qy, qz, qw] = quat_from_matrix(axes);
+        Some(MeshInfo { mp, moments: Vector::new(m[0], m[1], m[2]), principal: Rotation::from_xyzw(qx, qy, qz, qw) })
+    }
+}
+
+/// Convex hull collider of a point cloud. Dense meshes are thinned first (one point kept per
+/// cell of a grid 1/48 of the part's size), so contact stays quick; the hull then lies inside
+/// the true hull by at most a cell's diagonal.
+fn hull(pts: &[Vector]) -> Option<SharedShape> {
+    const KEEP_ALL: usize = 384;
+    let pts: Vec<Vector> = if pts.len() <= KEEP_ALL {
+        pts.to_vec()
+    } else {
+        let (mut lo, mut hi) = (pts[0], pts[0]);
+        for p in pts {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        let cell = ((hi - lo).max_element() / 48.0).max(1e-9);
+        let mut seen = std::collections::HashSet::new();
+        pts.iter()
+            .filter(|p| {
+                let k = ((**p - lo) / cell).floor();
+                seen.insert((k.x as i64, k.y as i64, k.z as i64))
+            })
+            .copied()
+            .collect()
+    };
+    SharedShape::convex_hull(&pts).or_else(|| {
+        // Flat or degenerate: fall back to the bounding box (at least 1 mm thick).
+        let (mut lo, mut hi) = (pts[0], pts[0]);
+        for p in &pts {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        let half = ((hi - lo) * 0.5).max(Vector::splat(0.0005));
+        let mid = (lo + hi) * 0.5;
+        Some(SharedShape::compound(vec![(Pose::from_parts(mid, Rotation::IDENTITY), SharedShape::cuboid(half.x, half.y, half.z))]))
+    })
 }
 
 pub const HAND_MAX_FORCE: f64 = 120.0;
@@ -481,6 +562,44 @@ impl World {
         self.bodies.push(b);
         self.dirty = true;
         (id, mp)
+    }
+
+    /// Add a part whose shape is a closed, outward-wound triangle mesh in its own design frame
+    /// (a part from the Part Studio), with its design frame posed at `x`, `q`.
+    ///
+    /// Mass, centre of mass and the full inertia tensor come from exact polyhedral integration;
+    /// the body's local frame sits at the centre of mass along the principal axes, so the
+    /// solver's diagonal inertia is exact for any shape. It collides as its convex hull.
+    /// Returns `None` for a mesh that does not enclose a volume.
+    pub fn add_mesh(
+        &mut self,
+        verts: &[[f64; 3]],
+        tris: &[[u32; 3]],
+        density: f64,
+        surface: Surface,
+        x: Vector,
+        q: Rotation,
+    ) -> Option<(u32, MeshInfo)> {
+        let info = MeshInfo::of(verts, tris, density)?;
+        let c = Vector::from(info.mp.com);
+        let inv = info.principal.conjugate();
+        let local: Vec<Vector> = verts.iter().map(|p| inv * (Vector::new(p[0], p[1], p[2]) - c)).collect();
+        let collider = hull(&local)?;
+        let id = self.next_id;
+        self.next_id += 1;
+        let q = q.normalize();
+        let mut b = Body::new_static(id, collider, x + q * c, surface);
+        b.mass = info.mp.mass;
+        b.inv_mass = 1.0 / info.mp.mass;
+        b.inertia = info.moments;
+        b.inv_inertia = Vector::new(1.0 / info.moments.x, 1.0 / info.moments.y, 1.0 / info.moments.z);
+        b.q = (q * info.principal).normalize();
+        b.q_prev = b.q;
+        b.x_prev = b.x;
+        b.update_aabb(0.0);
+        self.bodies.push(b);
+        self.dirty = true;
+        Some((id, info))
     }
 
     pub fn index_of(&self, id: u32) -> Option<usize> {
@@ -959,6 +1078,80 @@ mod tests {
         let y = w.body(id).unwrap().x.y;
         let exact = 10.0 - 0.5 * fo_core::G0 * 1.0;
         assert!((y - exact).abs() < 1e-9, "y={y} exact={exact}");
+    }
+
+    /// A block as a mesh, built tilted and off its design origin, must behave as the stock block.
+    #[test]
+    fn mesh_part_has_the_stock_parts_mass_and_inertia() {
+        let shape = PartShape::Block { x: 0.08, y: 0.03, z: 0.05 };
+        let (v, t) = shape.mesh(0);
+        let tilt = Rotation::from_axis_angle(Vector::new(1.0, 2.0, 0.5).normalize(), 0.7);
+        let off = Vector::new(0.02, -0.01, 0.03);
+        let verts: Vec<[f64; 3]> = v.iter().map(|p| (tilt * Vector::new(p[0], p[1], p[2]) + off).to_array()).collect();
+        let mut w = World::empty(1.0 / 2000.0);
+        let at = Vector::new(0.3, 1.0, -0.2);
+        let (id, info) = w.add_mesh(&verts, &t, 7850.0, steel(), at, Rotation::IDENTITY).unwrap();
+        let exact = shape.mass_props(7850.0);
+        assert!((info.mp.mass - exact.mass).abs() < 1e-12 * exact.mass);
+        let mut got = [info.moments.x, info.moments.y, info.moments.z];
+        let mut want = [exact.inertia[0], exact.inertia[1], exact.inertia[2]];
+        got.sort_by(f64::total_cmp);
+        want.sort_by(f64::total_cmp);
+        for (g, e) in got.iter().zip(want) {
+            assert!((g - e).abs() < 1e-9 * e, "moments {got:?} want {want:?}");
+        }
+        // The body frame sits at the centre of mass, its axes along the block's edges.
+        let b = w.body(id).unwrap();
+        assert!((b.x - (at + off)).length() < 1e-12, "x={:?}", b.x);
+        for e in [Vector::X, Vector::Y, Vector::Z] {
+            let axis = b.q * e;
+            let best = [Vector::X, Vector::Y, Vector::Z].iter().map(|k| (tilt * *k).dot(axis).abs()).fold(0.0, f64::max);
+            assert!((best - 1.0).abs() < 1e-9, "principal axis {axis:?} is not along an edge");
+        }
+    }
+
+    /// An off-centre mesh part (its centre of mass far from its design origin) lands flat.
+    #[test]
+    fn off_centre_mesh_part_rests_on_bench() {
+        let (v, t) = PartShape::Block { x: 0.06, y: 0.04, z: 0.03 }.mesh(0);
+        let verts: Vec<[f64; 3]> = v.iter().map(|p| [p[0] + 0.25, p[1] + 0.02, p[2]]).collect();
+        let mut w = World::with_bench(1.0 / 2000.0);
+        let (id, _) = w.add_mesh(&verts, &t, 2700.0, steel(), Vector::new(-0.2, bench::TOP_Y + 0.01, 0.0), Rotation::IDENTITY).unwrap();
+        w.step(4000);
+        let b = w.body(id).unwrap();
+        assert!((b.x.y - (bench::TOP_Y + 0.02)).abs() < 5e-4, "y={}", b.x.y);
+        assert!((b.x.x - 0.05).abs() < 2e-3, "x={}", b.x.x);
+        assert!(b.v.length() < 1e-3);
+    }
+
+    #[test]
+    fn open_or_empty_meshes_are_refused() {
+        let mut w = World::empty(1.0 / 2000.0);
+        let (v, t) = PartShape::Block { x: 0.06, y: 0.04, z: 0.03 }.mesh(0);
+        assert!(w.add_mesh(&v, &t[..6], 1000.0, steel(), Vector::ZERO, Rotation::IDENTITY).is_none());
+        assert!(w.add_mesh(&v, &[[0, 1, 99]; 12], 1000.0, steel(), Vector::ZERO, Rotation::IDENTITY).is_none());
+        let inside_out: Vec<[u32; 3]> = t.iter().map(|f| [f[0], f[2], f[1]]).collect();
+        assert!(w.add_mesh(&v, &inside_out, 1000.0, steel(), Vector::ZERO, Rotation::IDENTITY).is_none());
+        assert!(w.bodies.iter().all(|b| b.is_static()));
+    }
+
+    #[test]
+    fn principal_axes_of_a_repeated_moment_tensor() {
+        // A cylinder's tensor: two equal moments, so any axes across it are principal.
+        let (m, v) = principal_axes([2.0, 1.0, 2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(m, [2.0, 1.0, 2.0]);
+        assert_eq!(v, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        let (m, v) = principal_axes([3.0, 3.0, 1.0, -1.0, 0.0, 0.0]);
+        let mut s = m;
+        s.sort_by(f64::total_cmp);
+        assert!((s[0] - 1.0).abs() < 1e-14 && (s[1] - 2.0).abs() < 1e-14 && (s[2] - 4.0).abs() < 1e-14, "{m:?}");
+        let q = quat_from_matrix(v);
+        let r = Rotation::from_xyzw(q[0], q[1], q[2], q[3]);
+        for c in 0..3 {
+            let col = Vector::new(v[0][c], v[1][c], v[2][c]);
+            let e = [Vector::X, Vector::Y, Vector::Z][c];
+            assert!((r * e - col).length() < 1e-12);
+        }
     }
 
     #[test]

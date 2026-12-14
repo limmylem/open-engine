@@ -76,6 +76,91 @@ pub fn pendulum(p: &Value, tol: &Value) -> Outcome {
     }
 }
 
+/// A closed L-shaped prism: arms `a` (along x) and `b` (along y), thickness `t`, depth `w` along z,
+/// inside corner at (t, t). This is how the Part Studio hands a part to the kernel: a triangle mesh.
+fn l_bracket(a: f64, b: f64, t: f64, w: f64) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
+    let ring = [(0.0, 0.0), (a, 0.0), (a, t), (t, t), (t, b), (0.0, b)];
+    let n = ring.len() as u32;
+    let mut v: Vec<[f64; 3]> = ring.iter().map(|&(x, y)| [x, y, 0.0]).collect();
+    v.extend(ring.iter().map(|&(x, y)| [x, y, w]));
+    let mut f = Vec::new();
+    // Caps: a fan from the inside corner (index 3), which sees every other corner.
+    for i in [4u32, 5, 0, 1] {
+        let j = (i + 1) % n;
+        f.push([3, j, i]);
+        f.push([n + 3, n + i, n + j]);
+    }
+    for i in 0..n {
+        let j = (i + 1) % n;
+        f.push([i, j, n + j]);
+        f.push([i, n + j, n + i]);
+    }
+    (v, f)
+}
+
+/// An L-shaped bracket built as a mesh (its principal axes are not along its edges) swinging on
+/// a hinge through a bolt hole near one end: the same physical-pendulum law as the bar.
+pub fn mesh_pendulum(p: &Value, tol: &Value) -> Outcome {
+    let h = num(p, "h");
+    let amp = num(p, "amplitude_deg").to_radians();
+    let (v, t) = l_bracket(0.24, 0.12, 0.02, 0.015);
+    // Pivot near the end of the long arm.
+    let pivot = Vector::new(0.22, 0.01, 0.0075);
+    let mp = fo_mech::mesh_mass_props(&v, &t, 7850.0);
+    let com = Vector::from(mp.com);
+    let r = com - pivot;
+    let d = (r.x * r.x + r.y * r.y).sqrt();
+    let ip = mp.inertia[2] + mp.mass * d * d;
+    let k = (amp / 2.0).sin();
+    let exact = 4.0 * (ip / (mp.mass * G0 * d)).sqrt() * elliptic_k(k);
+
+    // Hang it with the centre of mass straight below the pivot, then swing it out by `amp`.
+    let hang = Rotation::from_rotation_z(-(r.x.atan2(-r.y)));
+    let q = Rotation::from_rotation_z(amp) * hang;
+    let mut w = World::empty(h);
+    let Some((id, info)) = w.add_mesh(&v, &t, 7850.0, steel(), -(q * pivot), q) else {
+        return Outcome { pass: false, detail: "the bracket mesh was refused".into() };
+    };
+    w.add_joint(JointKind::Hinge, 0, id, Vector::ZERO, Vector::Z);
+    let tilt = info.principal * Vector::X;
+    let angle = |w: &World| {
+        let b = w.body(id).unwrap();
+        b.x.x.atan2(-b.x.y)
+    };
+    let periods = num(p, "periods") as usize;
+    let mut crossings = Vec::new();
+    let mut prev = angle(&w);
+    let mut time = 0.0;
+    let limit = ((periods as f64 + 1.5) * exact / h) as usize;
+    for _ in 0..limit {
+        w.step(1);
+        time += h;
+        let a = angle(&w);
+        if prev < 0.0 && a >= 0.0 {
+            crossings.push(time - h * a / (a - prev));
+            if crossings.len() > periods {
+                break;
+            }
+        }
+        prev = a;
+    }
+    if crossings.len() <= periods {
+        return Outcome { pass: false, detail: "bracket did not swing".into() };
+    }
+    let measured = (crossings[periods] - crossings[0]) / periods as f64;
+    let rel = (measured - exact) / exact;
+    Outcome {
+        pass: rel.abs() <= num(tol, "period_rel"),
+        detail: format!(
+            "period {:.5} s, theory {:.5} s ({:+.3} %); principal axis {:.1}° off the long arm",
+            measured,
+            exact,
+            rel * 100.0,
+            tilt.y.atan2(tilt.x).to_degrees()
+        ),
+    }
+}
+
 /// A block on a frictionless slider down a 30° incline: s = ½·g·sin θ·t².
 pub fn slider_incline(p: &Value, tol: &Value) -> Outcome {
     let h = num(p, "h");

@@ -4,7 +4,7 @@
 // CPU falls behind, simulated time simply runs slower and the reported speed drops.
 
 import { WASM_BASE64 } from './wasm-bytes';
-import { OUT_CALLS, SUBSTEP, type ToWorker, type FromWorker, type Bench } from './protocol';
+import { OUT_CALLS, SNAP_HEADER, SNAP_STRIDE, SUBSTEP, type ToWorker, type FromWorker, type Bench } from './protocol';
 
 interface Kernel {
   memory: WebAssembly.Memory;
@@ -58,9 +58,29 @@ function out(ptr: number): number[] {
   return Array.from(f64(ptr, k.fo_out_len()));
 }
 
+/** Put a mesh in the kernel's input buffer: vertices then triangle indices. */
+function putMesh(verts: Float64Array, tris: Uint32Array) {
+  const n = verts.length + tris.length;
+  const ptr = (k.fo_in as (n: number) => number)(n);
+  const dst = f64(ptr, n);
+  dst.set(verts);
+  for (let i = 0; i < tris.length; i++) dst[verts.length + i] = tris[i];
+}
+
 function kitMass(code: number): number[] | null {
   const m = out((k.fo_asm_mass as (c: number) => number)(code));
   return m.length === 8 ? m : null;
+}
+
+/** A body's pose [x, y, z, qx, qy, qz, qw] from a fresh kernel snapshot. */
+function snapOf(id: number): number[] | null {
+  const ptr = k.fo_snapshot();
+  const d = f64(ptr, k.fo_snapshot_len());
+  for (let i = 0; i < d[0]; i++) {
+    const o = SNAP_HEADER + i * SNAP_STRIDE;
+    if (d[o] === id) return Array.from(d.subarray(o + 1, o + 8));
+  }
+  return null;
 }
 
 function snapshot() {
@@ -71,13 +91,14 @@ function snapshot() {
     traceAt = now;
     trace = Array.from({ length: asm[0] || 1 }, (_, c) => out((k.fo_asm_trace as (c: number) => number)(c)));
   }
+  const joints = out((k.fo_joints as () => number)());
   const ptr = k.fo_snapshot();
   const len = k.fo_snapshot_len();
   const src = f64(ptr, len);
   let buf = spare.pop();
   if (!buf || buf.byteLength < len * 8) buf = new ArrayBuffer(Math.max(len * 8, 4096));
   new Float64Array(buf, 0, len).set(src);
-  post({ t: 'snap', buf, len, speed, stepsPerSec, asm, trace }, [buf]);
+  post({ t: 'snap', buf, len, speed, stepsPerSec, asm, joints, trace }, [buf]);
 }
 
 function tick() {
@@ -132,6 +153,26 @@ ctx.onmessage = (ev: MessageEvent<ToWorker>) => {
     case 'mass':
       post({ t: 'mass', req: m.req, mass: massOf(m.kind, m.params, m.density) });
       break;
+    case 'addMesh': {
+      const [ms, md, e, r] = m.surface;
+      const { p, q } = m.pose;
+      putMesh(m.verts, m.tris);
+      const add = k.fo_add_mesh as (...a: number[]) => number;
+      const id = add(m.verts.length / 3, m.tris.length / 3, m.density, ms, md, e, r, p[0], p[1], p[2], q[0], q[1], q[2], q[3], m.bodyPose ? 1 : 0);
+      const mass = id ? out((k.fo_out as () => number)()) : null;
+      if (id && m.vel) {
+        const s = snapOf(id);
+        if (s) k.fo_set_state(id, s[0], s[1], s[2], s[3], s[4], s[5], s[6], ...m.vel);
+      }
+      post({ t: 'added', req: m.req, id, mass });
+      break;
+    }
+    case 'meshMass': {
+      putMesh(m.verts, m.tris);
+      const r = out((k.fo_mesh_mass as (...a: number[]) => number)(m.verts.length / 3, m.tris.length / 3, m.density));
+      post({ t: 'mass', req: m.req, mass: r.length ? r : null });
+      break;
+    }
     case 'remove':
       m.ids.forEach((id) => k.fo_remove(id));
       break;

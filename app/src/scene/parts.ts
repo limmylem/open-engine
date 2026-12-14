@@ -3,6 +3,7 @@
 import * as THREE from 'three';
 import { engineInfo } from '../engine/kit';
 import { kitExtent, materialByKey, type PartSpec } from '../parts/catalog';
+import { customGeometry } from '../studio/library';
 import { enginePartMesh } from './engine';
 import { plainWood } from './textures';
 
@@ -54,7 +55,7 @@ export function partMesh(s: PartSpec): THREE.Object3D {
     }
     return g;
   }
-  const mesh = new THREE.Mesh(partGeometry(s), partMaterial(s));
+  const mesh = new THREE.Mesh(s.design ? customGeometry(s.design) : partGeometry(s), partMaterial(s));
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   return mesh;
