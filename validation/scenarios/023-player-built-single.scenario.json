@@ -1,0 +1,15 @@
+{
+  "name": "Player-built single: the bench single's parts on a player's joints, cylinder found from them",
+  "kind": "player_built_single",
+  "reference": "The rig's bench single under the same load (scenario 013): the same engine, so the same speed, IMEP and efficiency, and 8.5 : 1 found from the gap to the head",
+  "params": {
+    "crank_s": 1.0,
+    "load_nm": 14.0,
+    "t": 6.0,
+    "wall_k": 420.0
+  },
+  "tolerance": {
+    "rel": 0.02,
+    "cr": 0.01
+  }
+}

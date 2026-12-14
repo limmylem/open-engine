@@ -4,7 +4,8 @@
 //! results read straight out of linear memory as Float64Array views.
 
 use fo_mech::assembly::{p0, Assembly, Part, Slot, CODES, ERR_NO_SUCH_PART, TANK_KG};
-use fo_mech::{bench, Design, Grab, JointKind, Layout, MeshInfo, Motor, PartShape, Rotation, Surface, Vector, World};
+use fo_mech::{bench, make_cylinder, train, Breathing, Cylinder, Design, Engine, Grab, JointKind, Layout, MeshInfo, Motor, PartShape, Rotation, Surface, Vector, World};
+use fo_mech::fo_thermo::{Settings, ValveSpec};
 use std::f64::consts::PI;
 
 struct State {
@@ -16,6 +17,8 @@ struct State {
     inp: Vec<f64>,
     /// Joints the player made between parts (not the engine's own).
     user_joints: Vec<u32>,
+    /// Cylinders the player made from their own parts: engine id, swept and clearance volume.
+    user_cyls: Vec<(u32, f64, f64)>,
     asm: Option<Assembly>,
 }
 
@@ -38,7 +41,7 @@ pub extern "C" fn fo_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn fo_init(h: f64) {
-    let s = State { world: World::with_bench(h), snap: Vec::with_capacity(1024), scratch: [0.0; 16], out: Vec::with_capacity(2048), inp: Vec::new(), user_joints: Vec::new(), asm: None };
+    let s = State { world: World::with_bench(h), snap: Vec::with_capacity(1024), scratch: [0.0; 16], out: Vec::with_capacity(2048), inp: Vec::new(), user_joints: Vec::new(), user_cyls: Vec::new(), asm: None };
     unsafe {
         *std::ptr::addr_of_mut!(STATE) = Some(s);
     }
@@ -125,6 +128,8 @@ pub extern "C" fn fo_remove(id: u32) -> u32 {
 pub extern "C" fn fo_clear() {
     let s = st();
     s.world.clear_parts();
+    s.user_joints.clear();
+    s.user_cyls.clear();
     if let Some(a) = s.asm.as_mut() {
         a.reset();
     }
@@ -649,46 +654,49 @@ pub extern "C" fn fo_asm_state() -> *const f64 {
     for k in 0..a.cylinders() {
         let start = v.len();
         match w.engine(a.engine[k]) {
-            Some(e) => {
-                let g = &e.gas;
-                let l = &g.last;
-                v.extend_from_slice(&[
-                    1.0,
-                    e.cycle_angle(&w.joints),
-                    g.p(),
-                    g.t(),
-                    g.man_p(),
-                    g.lambda(),
-                    g.wall,
-                    g.fuel_rate,
-                    g.lift_in,
-                    g.lift_ex,
-                    g.xb,
-                    g.v,
-                    g.cycles as f64,
-                    l.work,
-                    l.duration,
-                    l.fuel_trapped,
-                    l.air_trapped,
-                    l.fired as u32 as f64,
-                    l.misfire as u32 as f64,
-                    l.peak_p,
-                    l.peak_deg,
-                    if l.ex_mass > 0.0 { l.ex_heat / l.ex_mass } else { 0.0 },
-                    l.heat_loss,
-                    l.fuel_burned,
-                    e.struck as u32 as f64,
-                    w.ambient.pressure_pa,
-                    g.wall_bulk,
-                    g.vaporised(),
-                    g.plate,
-                ]);
-            }
+            Some(e) => v.extend_from_slice(&gas_block(e, w)),
             None => v.push(0.0),
         }
         v.resize(start + STATE_GAS, 0.0);
     }
     put(&v)
+}
+
+/// One cylinder's gas, the per-cylinder block of `fo_asm_state` (and of `fo_cyls`).
+fn gas_block(e: &Engine, w: &World) -> [f64; 29] {
+    let g = &e.gas;
+    let l = &g.last;
+    [
+        1.0,
+        e.cycle_angle(&w.joints),
+        g.p(),
+        g.t(),
+        g.man_p(),
+        g.lambda(),
+        g.wall,
+        g.fuel_rate,
+        g.lift_in,
+        g.lift_ex,
+        g.xb,
+        g.v,
+        g.cycles as f64,
+        l.work,
+        l.duration,
+        l.fuel_trapped,
+        l.air_trapped,
+        l.fired as u32 as f64,
+        l.misfire as u32 as f64,
+        l.peak_p,
+        l.peak_deg,
+        if l.ex_mass > 0.0 { l.ex_heat / l.ex_mass } else { 0.0 },
+        l.heat_loss,
+        l.fuel_burned,
+        e.struck as u32 as f64,
+        w.ambient.pressure_pa,
+        g.wall_bulk,
+        g.vaporised(),
+        g.plate,
+    ]
 }
 
 /// A cylinder's last full cycle: pressure (Pa) and volume (m³) by crank degree, 720 + 720
@@ -697,6 +705,152 @@ pub extern "C" fn fo_asm_state() -> *const f64 {
 pub extern "C" fn fo_asm_trace(cyl: u32) -> *const f64 {
     let (a, w) = asm();
     match a.engine.get(cyl as usize).and_then(|e| w.engine(*e)) {
+        Some(e) => {
+            let mut v = Vec::with_capacity(1440);
+            v.extend_from_slice(&e.gas.last_p);
+            v.extend_from_slice(&e.gas.last_v);
+            put(&v)
+        }
+        None => put(&[]),
+    }
+}
+
+// ---------- cylinders built from the player's own parts ----------
+
+/// Values per cylinder in `fo_cyls`: [engine id, main joint, piston body, rpm, fuel kg,
+/// swept m³, clearance m³, bore m, then the 32-value gas block of `fo_asm_state`].
+pub const CYL_HEADER: usize = 8;
+
+/// Find the crank train behind a piston body: [0 or a problem code (`TrainProblem`), slider,
+/// wrist, pin and main joint ids, rod and crank bodies, bore axis xyz (toward the head),
+/// crank centre xyz, crank axis xyz, throw, rod length, offset, stroke, distance below TDC,
+/// crank angle past TDC (°)].
+#[no_mangle]
+pub extern "C" fn fo_cyl_probe(piston: u32) -> *const f64 {
+    let w = &st().world;
+    match train::find(w, piston) {
+        Ok(t) => {
+            let mut v = vec![0.0, t.slide as f64, t.wrist as f64, t.pin as f64, t.main as f64, t.rod as f64, t.crank as f64];
+            v.extend_from_slice(&t.axis.to_array());
+            v.extend_from_slice(&t.center.to_array());
+            v.extend_from_slice(&t.crank_axis.to_array());
+            v.extend_from_slice(&[t.throw, t.rod_len, t.offset, t.stroke, t.to_tdc, t.phase]);
+            put(&v)
+        }
+        Err(e) => put(&[e as i32 as f64]),
+    }
+}
+
+/// The bench single's valves, cam, carburettor and rev limit scaled to a bore and stroke:
+/// [intake d, lift, opens °, closes °, exhaust d, lift, opens °, closes °, throttle bore, rev limit rpm].
+#[no_mangle]
+pub extern "C" fn fo_cyl_breathing(bore: f64, stroke: f64) -> *const f64 {
+    let b = Breathing::stock(bore.clamp(0.01, 0.4), stroke.clamp(0.01, 0.4));
+    put(&[
+        b.intake.d, b.intake.lift, b.intake.open, b.intake.close, b.exhaust.d, b.exhaust.lift, b.exhaust.open, b.exhaust.close, b.throttle_d, b.rev_limit,
+    ])
+}
+
+/// Make a cylinder from the input buffer (`fo_in`): [piston body, crown xyz (world, now),
+/// gap to the head (m), gas volume now (m³, 0 = bore area × gap), bore, friction (0/1),
+/// intake d, lift, opens, closes, exhaust d, lift, opens, closes, throttle bore, rev limit
+/// rpm, fuel kg, wall K]. Returns the engine id, or minus a problem code
+/// (`CylinderProblem::code`). On success `fo_out` holds [stroke, swept, clearance,
+/// compression ratio, starting cycle °].
+#[no_mangle]
+pub extern "C" fn fo_cyl_add() -> i32 {
+    let s = st();
+    let v = std::mem::take(&mut s.inp);
+    if v.len() < 20 || v.iter().any(|x| !x.is_finite()) {
+        s.inp = v;
+        return -21;
+    }
+    let valve = |o: usize| ValveSpec { d: v[o].max(0.0), lift: v[o + 1].max(0.0), open: v[o + 2], close: v[o + 3] };
+    let c = Cylinder {
+        piston: v[0] as u32,
+        crown: Vector::new(v[1], v[2], v[3]),
+        gap: v[4],
+        volume: v[5],
+        bore: v[6],
+        friction: v[7] != 0.0,
+        breathing: Breathing { intake: valve(8), exhaust: valve(12), throttle_d: v[16].max(0.001), rev_limit: v[17].max(0.0) },
+    };
+    let settings = Settings { wall_t: v[19].clamp(200.0, 600.0), throttle: 0.3, ..Settings::default() };
+    let r = make_cylinder(&mut s.world, &c, settings);
+    s.inp = v;
+    match r {
+        Ok(m) => {
+            if let Some(e) = s.world.engine_mut(m.engine) {
+                e.gas.tank = s.inp[18].clamp(0.0, TANK_KG);
+            }
+            s.user_cyls.push((m.engine, m.swept, m.clearance));
+            s.out.clear();
+            s.out.extend_from_slice(&[m.train.stroke, m.swept, m.clearance, m.compression(), m.train.phase]);
+            m.engine as i32
+        }
+        Err(e) => -e.code(),
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fo_cyl_remove(id: u32) -> u32 {
+    let s = st();
+    if !s.user_cyls.iter().any(|c| c.0 == id) {
+        return 0;
+    }
+    s.user_cyls.retain(|c| c.0 != id);
+    s.world.remove_engine(id) as u32
+}
+
+/// A player's cylinder's controls: 0 throttle (0–1), 1 air–fuel ratio, 2 spark advance °,
+/// 3 ignition (0/1), 4 choke (0/1), 7 add fuel (kg), 8 rev limit rpm (0 = none),
+/// 9 governed speed rpm (0 = no governor).
+#[no_mangle]
+pub extern "C" fn fo_cyl_set(id: u32, key: u32, value: f64) {
+    let s = st();
+    if !value.is_finite() || !s.user_cyls.iter().any(|c| c.0 == id) {
+        return;
+    }
+    let Some(e) = s.world.engine_mut(id) else { return };
+    let g = &mut e.gas.s;
+    match key {
+        0 => g.throttle = value.clamp(0.0, 1.0),
+        1 => g.afr = value.clamp(6.0, 24.0),
+        2 => g.advance = value.clamp(-10.0, 60.0),
+        3 => g.ignition = value != 0.0,
+        4 => g.choke = value != 0.0,
+        7 => e.gas.tank = (e.gas.tank + value).clamp(0.0, TANK_KG),
+        8 => g.rev_limit = value.max(0.0) * PI / 30.0,
+        9 => g.governor = value.max(0.0) * PI / 30.0,
+        _ => return,
+    }
+    let crank = e.crank_joint;
+    s.world.wake_joint(crank);
+}
+
+/// Every cylinder the player made: [count, then per cylinder `CYL_HEADER` + 32 values].
+#[no_mangle]
+pub extern "C" fn fo_cyls() -> *const f64 {
+    let s = st();
+    let w = &s.world;
+    s.user_cyls.retain(|c| w.engine(c.0).is_some());
+    let mut v = vec![s.user_cyls.len() as f64];
+    for &(id, swept, clearance) in &s.user_cyls {
+        let e = w.engine(id).expect("kept above");
+        let start = v.len();
+        let rate = e.crank_rate(&w.joints);
+        v.extend_from_slice(&[id as f64, e.crank_joint as f64, e.piston as f64, rate * 30.0 / PI, e.gas.tank, swept, clearance, e.gas.geo.bore]);
+        v.extend_from_slice(&gas_block(e, w));
+        v.resize(start + CYL_HEADER + STATE_GAS, 0.0);
+    }
+    put(&v)
+}
+
+/// A player's cylinder's last full cycle, as `fo_asm_trace`.
+#[no_mangle]
+pub extern "C" fn fo_cyl_trace(id: u32) -> *const f64 {
+    let s = st();
+    match s.user_cyls.iter().find(|c| c.0 == id).and_then(|c| s.world.engine(c.0)) {
         Some(e) => {
             let mut v = Vec::with_capacity(1440);
             v.extend_from_slice(&e.gas.last_p);

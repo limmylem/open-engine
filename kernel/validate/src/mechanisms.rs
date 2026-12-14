@@ -381,29 +381,44 @@ pub fn otto_cycle(p: &Value, tol: &Value) -> Outcome {
 
 /// The full model: start the bench single with its starter, open the throttle, load it on
 /// the brake, then average the fired cycles of the last second.
-pub fn fired_engine(p: &Value, tol: &Value) -> Outcome {
-    let mut w = World::empty(1.0 / 2000.0);
-    let mut s = RigSpec::bench_single(Vector::ZERO);
-    // Dynamometers measure a warmed-up engine: walls at running temperature, so all the petrol evaporates.
-    s.settings.wall_t = num(p, "wall_k");
-    let r = rig::build(&mut w, &s, true);
-    rig::starter(&mut w, &r, true, 40.0, 400.0);
-    w.step((num(p, "crank_s") * 2000.0) as u32);
-    rig::starter(&mut w, &r, false, 0.0, 0.0);
+/// A fired engine's averages over one second of running.
+pub struct Run {
+    pub rpm: f64,
+    pub fired: u32,
+    pub cycles: u32,
+    pub imep: f64,
+    pub eta: f64,
+    pub ve: f64,
+    pub lambda: f64,
+    pub peak_p: f64,
+    pub peak_deg: f64,
+    pub exhaust_t: f64,
+}
+
+/// Crank an engine on its main joint, let it run up under `load_nm`, then average one second.
+/// The starter turns the joint the way its angle grows.
+pub fn run_engine(w: &mut World, main: u32, engine: u32, crank_s: f64, load_nm: f64, t: f64) -> Run {
+    let set_starter = |w: &mut World, on: bool| {
+        if let Some(j) = w.joint_mut(main) {
+            j.motor = if on { Some(Motor { speed: 400.0 * PI / 30.0, max: 40.0, one_way: true }) } else { None };
+        }
+        w.wake_joint(main);
+    };
+    set_starter(w, true);
+    w.step((crank_s * 2000.0) as u32);
+    set_starter(w, false);
     w.step(1000);
-    let load = num(p, "load_nm");
-    w.joint_mut(r.main).unwrap().brake = load;
-    let settle = num(p, "t") - num(p, "crank_s") - 0.5 - 1.0;
+    w.joint_mut(main).unwrap().brake = load_nm;
+    let settle = t - crank_s - 0.5 - 1.0;
     w.step((settle * 2000.0) as u32);
-    // Average over one more second.
     let mut acc = fo_mech::fo_thermo::CycleStats::default();
     let (mut fired, mut cycles, mut rate, mut steps) = (0u32, 0u32, 0.0, 0u32);
-    let mut seen = w.engine(r.engine).unwrap().gas.cycles;
+    let mut seen = w.engine(engine).unwrap().gas.cycles;
     for _ in 0..2000 {
         w.step(1);
-        rate += w.joint(r.main).unwrap().rate;
+        rate += w.joint(main).unwrap().rate;
         steps += 1;
-        let g = &w.engine(r.engine).unwrap().gas;
+        let g = &w.engine(engine).unwrap().gas;
         if g.cycles != seen {
             seen = g.cycles;
             cycles += 1;
@@ -420,17 +435,35 @@ pub fn fired_engine(p: &Value, tol: &Value) -> Outcome {
             }
         }
     }
-    let e = w.engine(r.engine).unwrap();
-    let rpm = rate / steps as f64 * 30.0 / PI;
+    let e = w.engine(engine).unwrap();
     let n = fired.max(1) as f64;
     let vd = e.gas.geo.displacement;
-    let imep = acc.work / n / vd;
-    // Indicated fuel conversion efficiency: work per unit of fuel energy taken in (Heywood eq. 2.24).
-    let eta = if acc.fuel_trapped > 0.0 { acc.work / (acc.fuel_trapped * e.gas.fuel.lhv) } else { 0.0 };
     let rho = 101_325.0 / (287.05 * 293.15);
-    let ve = acc.air_trapped / n / (rho * vd);
+    Run {
+        rpm: (rate / steps as f64 * 30.0 / PI).abs(),
+        fired,
+        cycles,
+        imep: acc.work / n / vd,
+        // Indicated fuel conversion efficiency: work per unit of fuel energy taken in (Heywood eq. 2.24).
+        eta: if acc.fuel_trapped > 0.0 { acc.work / (acc.fuel_trapped * e.gas.fuel.lhv) } else { 0.0 },
+        ve: acc.air_trapped / n / (rho * vd),
+        lambda: if acc.fuel_trapped > 0.0 { acc.air_trapped / (acc.fuel_trapped * 14.7) } else { 0.0 },
+        peak_p: acc.peak_p / n,
+        peak_deg: acc.peak_deg / n,
+        exhaust_t: if acc.ex_mass > 0.0 { acc.ex_heat / acc.ex_mass } else { 0.0 },
+    }
+}
+
+pub fn fired_engine(p: &Value, tol: &Value) -> Outcome {
+    let mut w = World::empty(1.0 / 2000.0);
+    let mut s = RigSpec::bench_single(Vector::ZERO);
+    // Dynamometers measure a warmed-up engine: walls at running temperature, so all the petrol evaporates.
+    s.settings.wall_t = num(p, "wall_k");
+    let r = rig::build(&mut w, &s, true);
+    let load = num(p, "load_nm");
+    let m = run_engine(&mut w, r.main, r.engine, num(p, "crank_s"), load, num(p, "t"));
+    let (rpm, fired, cycles, imep, eta, ve, lambda) = (m.rpm, m.fired, m.cycles, m.imep, m.eta, m.ve, m.lambda);
     let power = load * rpm * PI / 30.0;
-    let lambda = if acc.fuel_trapped > 0.0 { acc.air_trapped / (acc.fuel_trapped * 14.7) } else { 0.0 };
     let in_range = |v: f64, k: &str| {
         let r = &tol[k];
         v >= r[0].as_f64().unwrap() && v <= r[1].as_f64().unwrap()
@@ -450,9 +483,99 @@ pub fn fired_engine(p: &Value, tol: &Value) -> Outcome {
             eta * 100.0,
             ve * 100.0,
             lambda,
-            acc.peak_p / n / 1e5,
-            acc.peak_deg / n,
-            if acc.ex_mass > 0.0 { acc.ex_heat / acc.ex_mass } else { 0.0 }
+            m.peak_p / 1e5,
+            m.peak_deg,
+            m.exhaust_t
+        ),
+    }
+}
+
+/// The bench single built the way a player builds one: the same parts, but joined with
+/// their own joints (anchors wherever a click put them, axes either way round, the bench on
+/// the other side of the slider), and the cylinder found from those joints and the gap to
+/// the head, as `train::make_cylinder` finds it. It must run like the rig's single.
+pub fn player_built_single(p: &Value, tol: &Value) -> Outcome {
+    let crank_s = num(p, "crank_s");
+    let load = num(p, "load_nm");
+    let t = num(p, "t");
+    let mut s = RigSpec::bench_single(Vector::ZERO);
+    s.settings.wall_t = num(p, "wall_k");
+
+    let mut wr = World::empty(1.0 / 2000.0);
+    let rig_ref = rig::build(&mut wr, &s, true);
+    let a = run_engine(&mut wr, rig_ref.main, rig_ref.engine, crank_s, load, t);
+
+    // The same bodies, with the rig's joints taken away and a player's put in.
+    let mut w = World::empty(1.0 / 2000.0);
+    let r = rig::build(&mut w, &s, false);
+    for id in [r.main, r.big_end, r.small_end, r.slide] {
+        w.remove_joint(id);
+    }
+    let pose = |w: &World, id: u32| {
+        let b = w.body(id).unwrap();
+        (b.x, b.q)
+    };
+    let rr = 0.5 * s.stroke;
+    let alpha = s.phase.to_radians();
+    let (pin, wrist, _) = rig::kinematics(rr, s.rod, alpha);
+    let z = Vector::Z;
+    // The main bearing picked on the shaft's far face (axis −Z), the crank pin on the rod's
+    // side face, the wrist pin from the piston's side, and the slider on the crown, pointing down.
+    let main = w.add_joint(JointKind::Hinge, 0, r.crank, Vector::ZERO + z * 0.02, -z);
+    w.add_joint(JointKind::Hinge, r.crank, r.rod, pin + z * 0.009, z);
+    w.add_joint(JointKind::Hinge, r.piston, r.rod, wrist - z * 0.015, -z);
+    let (px, pq) = pose(&w, r.piston);
+    let crown_local = {
+        // The rig places the piston with its crown s.ch above the wrist pin.
+        let crown_world = wrist + Vector::Y * s.ch;
+        pq.inverse() * (crown_world - px)
+    };
+    let crown = px + pq * crown_local;
+    w.add_joint(JointKind::Slider, 0, r.piston, crown, -Vector::Y);
+    let head = Vector::Y * (rr + s.rod + s.ch + s.squish);
+    let area = 0.25 * PI * s.bore * s.bore;
+    let gap = (head - crown).dot(Vector::Y);
+    let cyl = fo_mech::Cylinder {
+        piston: r.piston,
+        crown,
+        gap,
+        volume: area * gap + s.chamber,
+        bore: s.bore,
+        breathing: fo_mech::Breathing::stock(s.bore, s.stroke),
+        friction: true,
+    };
+    let made = match fo_mech::make_cylinder(&mut w, &cyl, s.settings) {
+        Ok(m) => m,
+        Err(e) => return Outcome { pass: false, detail: format!("not recognised: {e:?}") },
+    };
+    let b = run_engine(&mut w, main, made.engine, crank_s, load, t);
+    let rel = |x: f64, y: f64| (x - y) / y;
+    let (d_rpm, d_imep, d_eta) = (rel(b.rpm, a.rpm), rel(b.imep, a.imep), rel(b.eta, a.eta));
+    let lim = num(tol, "rel");
+    let pass = (made.compression() - 8.5).abs() < num(tol, "cr")
+        && (made.train.stroke - s.stroke).abs() < 1e-9
+        && b.fired * 10 >= b.cycles * 9
+        && d_rpm.abs() < lim
+        && d_imep.abs() < lim
+        && d_eta.abs() < lim;
+    Outcome {
+        pass,
+        detail: format!(
+            "found stroke {:.1} mm, {:.2} : 1, starting {:.0}° into the cycle; {:.0} rpm, IMEP {:.2} bar, indicated eff. {:.1} %, fired {}/{} against the rig's {:.0} rpm, {:.2} bar, {:.1} % ({:+.2} %, {:+.2} %, {:+.2} %)",
+            made.train.stroke * 1e3,
+            made.compression(),
+            made.train.phase,
+            b.rpm,
+            b.imep / 1e5,
+            b.eta * 100.0,
+            b.fired,
+            b.cycles,
+            a.rpm,
+            a.imep / 1e5,
+            a.eta * 100.0,
+            d_rpm * 100.0,
+            d_imep * 100.0,
+            d_eta * 100.0
         ),
     }
 }

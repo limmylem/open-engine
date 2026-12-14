@@ -11,6 +11,7 @@ pub mod engine;
 pub mod joint;
 pub mod mass;
 pub mod rig;
+pub mod train;
 pub mod world;
 
 pub use fo_core;
@@ -20,4 +21,5 @@ pub use engine::{Engine, EngineSpec};
 pub use joint::{Joint, JointKind, Motor};
 pub use mass::{crank_dims, mesh_mass_props, piston_dims, principal_axes, quat_from_matrix, rod_dims, MassProps, PartShape};
 pub use parry3d_f64::math::{Pose, Rotation, Vector};
+pub use train::{make_cylinder, Breathing, Cylinder, CylinderProblem, Made, Train, TrainProblem};
 pub use world::{bench, Body, Grab, MeshInfo, Surface, World, HAND_MAX_FORCE};
