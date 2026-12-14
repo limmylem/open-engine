@@ -8,7 +8,7 @@ import {
 import type { KernelClient, MassProps } from './kernel/client';
 import type { Pose } from './kernel/protocol';
 import { extent, kernelCode, kernelDensity, kernelParams, kitExtent, kitSpec, materialByKey, specProblem, type PartSpec, type Units } from './parts/catalog';
-import type { Bench3D, SnapHint } from './scene/bench3d';
+import type { Bench3D, SnapHint, Tool } from './scene/bench3d';
 import type { CamState } from './scene/camera';
 import { disposeObject, partMesh } from './scene/parts';
 
@@ -57,6 +57,12 @@ export interface State {
   panel: 'engine' | 'part' | 'design';
   /** Counts design changes (so views of the kit refresh). */
   designs: number;
+  /** What a click on the bench does: pick parts up, or measure with the tape. */
+  tool: Tool;
+  /** Snap to the grid and to 15° when placing, turning and measuring. */
+  snap: boolean;
+  /** The bench lamp: on or off, and how bright (1 = full). */
+  lamp: { on: boolean; power: number };
 }
 
 export const useStore = create<State>(() => ({
@@ -80,6 +86,9 @@ export const useStore = create<State>(() => ({
   tutorial: null,
   panel: 'engine',
   designs: 0,
+  tool: 'hand',
+  snap: false,
+  lamp: { on: true, power: 1 },
 }));
 
 const set = useStore.setState;
@@ -254,6 +263,46 @@ export function putBackFallen() {
     const z = 0.1 + Math.floor(i / 6) * 0.18;
     kernel.setState(p.kid, { p: [x, top + extent(p.spec) / 2 + 0.05, z], q: [0, 0, 0, 1] });
   });
+}
+
+export function setTool(tool: Tool) {
+  set({ tool });
+  view.setTool(tool);
+}
+
+export function setSnap(snap: boolean) {
+  set({ snap });
+  view.setSnap(snap);
+}
+
+export function setLamp(on: boolean, power = get().lamp.power) {
+  set({ lamp: { on, power } });
+  view.setLamp(on, power);
+}
+
+/** A loose part the hand can turn with the ring or the keys (fitted parts move with the engine). */
+export function turnable(uid: number): boolean {
+  const r = get().parts.find((p) => p.uid === uid);
+  return !!r && !r.fitted;
+}
+
+/** Turn the selected loose part a step about the vertical (15°, or 90° with Shift). */
+export function turnSelected(deg: number) {
+  view.turnSelected((deg * Math.PI) / 180);
+}
+
+export function tipSelected() {
+  view.tipSelected();
+}
+
+/** A copy of the selected piece of stock, set down beside it (kit parts are one of each). */
+export async function duplicateSelected(): Promise<number | null> {
+  const rec = get().parts.find((p) => p.uid === get().selected);
+  if (!rec || rec.spec.kit != null) return null;
+  const at = poseOf(rec.kid);
+  if (!at) return addPart(rec.spec);
+  const step = Math.max(0.04, extent(rec.spec) + 0.02);
+  return addPart(rec.spec, { p: [at.p[0] + step, at.p[1] + 0.01, at.p[2]], q: at.q });
 }
 
 export function focusSelected() {
@@ -585,6 +634,8 @@ export interface Saved {
   design?: Design;
   cutaway?: boolean;
   tutorial?: number | null;
+  snap?: boolean;
+  lamp?: { on: boolean; power: number };
 }
 
 export function saveState(): Saved {
@@ -600,12 +651,16 @@ export function saveState(): Saved {
     engine: st ? { throttle: st.throttle, afr: st.afr, advance: st.advance, choke: st.choke, brake: st.brake, fuel: st.fuel, governor: st.governor } : undefined,
     cutaway: s.cutaway,
     tutorial: s.tutorial,
+    snap: s.snap || undefined,
+    lamp: s.lamp.on && s.lamp.power === 1 ? undefined : s.lamp,
   };
 }
 
 export async function restore(d: Saved) {
   setUnits(d.units === 'in' ? 'in' : 'mm');
   setGrid(d.grid !== false);
+  setSnap(!!d.snap);
+  if (d.lamp) setLamp(!!d.lamp.on, Math.min(1.5, Math.max(0.1, Number(d.lamp.power) || 1)));
   // The stand takes the saved design first, so the kit's parts exist to put back.
   if (d.design && JSON.stringify(d.design) !== JSON.stringify(currentDesign())) {
     if (await setDesign(d.design, false)) await setDesign(STOCK, false);

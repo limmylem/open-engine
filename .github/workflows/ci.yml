@@ -56,11 +56,12 @@ jobs:
         run: |
           npm install --no-save playwright@1.63.0
           npx playwright install --with-deps chromium
-      - name: Smoke test
+      - name: Smoke test and screenshot baselines
         run: |
           npm run preview > preview.log 2>&1 &
           npx --yes wait-on@8 --timeout 60000 http://localhost:4173/
           npm run test:e2e
+          npm run test:visual
       - name: Upload screenshots
         if: always()
         uses: actions/upload-artifact@v4

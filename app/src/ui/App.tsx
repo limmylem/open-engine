@@ -4,9 +4,9 @@ import { KernelClient } from '../kernel/client';
 import { MATERIALS, PRESETS, SHAPES, describeSize, fmtLen, fmtMass, kernelParams, materialByKey, specProblem, type PartSpec, type ShapeKind, type Units } from '../parts/catalog';
 import { Bench3D } from '../scene/bench3d';
 import {
-  addPart, attach, clearBench, CONTROL, engineState, fallenParts, fitPart, fitProblem, focusSelected, kernelRef, kitPose, kitSpan, layoutKit, putBackFallen, redo,
-  removeSelected, restore, select, setControl, setCutaway, setDesign, setGrid, setRun, setUnits, snapHint, socketPose, stepOnce, undo, unfitPart, unfitProblem, useStore,
-  viewRef, type Saved,
+  addPart, attach, clearBench, CONTROL, duplicateSelected, engineState, fallenParts, fitPart, fitProblem, focusSelected, kernelRef, kitPose, kitSpan, layoutKit, putBackFallen, redo,
+  removeSelected, restore, select, setControl, setCutaway, setDesign, setGrid, setLamp, setRun, setSnap, setTool, setUnits, snapHint, socketPose, stepOnce, tipSelected, turnable,
+  turnSelected, undo, unfitPart, unfitProblem, useStore, viewRef, type Saved,
 } from '../store';
 import { Designer } from './Designer';
 import { EnginePanel, engineSummary, useTick } from './EnginePanel';
@@ -28,7 +28,7 @@ export function App({ boot }: { boot: Saved | null }) {
     k.ready().then(async (bench) => {
       if (!alive || !host.current) return;
       try {
-        v = new Bench3D(host.current, k, bench, { select, snap: snapHint, fit: (uid) => void fitPart(uid) }, boot?.cam);
+        v = new Bench3D(host.current, k, bench, { select, snap: snapHint, fit: (uid) => void fitPart(uid), turnable }, boot?.cam);
       } catch (e) {
         // No WebGL (hardware acceleration off, a locked-down browser): say so plainly rather than stop.
         // The kernel is fine, so prove it with one real computation: the mass of the demo flywheel blank.
@@ -80,6 +80,15 @@ export function App({ boot }: { boot: Saved | null }) {
       if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey) return setCutaway(!useStore.getState().cutaway);
       if ((e.key === 'e' || e.key === 'E') && !e.ctrlKey && !e.metaKey) return viewRef()?.lookAtEngine();
       const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 'd') {
+        e.preventDefault();
+        void duplicateSelected();
+        return;
+      }
+      if (!mod && (e.key === 'm' || e.key === 'M')) return setTool(useStore.getState().tool === 'measure' ? 'hand' : 'measure');
+      if (!mod && (e.key === 'n' || e.key === 'N')) return setSnap(!useStore.getState().snap);
+      if (!mod && (e.key === 'r' || e.key === 'R')) return turnSelected(e.shiftKey ? -15 : 15);
+      if (!mod && (e.key === 't' || e.key === 'T')) return tipSelected();
       if (mod && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) redo();
@@ -96,6 +105,7 @@ export function App({ boot }: { boot: Saved | null }) {
         const st = useStore.getState();
         setRun(!st.paused);
       } else if (e.key === 'Escape') {
+        if (useStore.getState().tool === 'measure') setTool('hand');
         select(null);
         useStore.setState({ help: false });
       } else if (e.key === 'g' || e.key === 'G') setGrid(!useStore.getState().grid);
@@ -154,6 +164,7 @@ export function App({ boot }: { boot: Saved | null }) {
           )}
           {s.ready && <Hud />}
           {s.ready && <ViewPad />}
+          {s.ready && <ToolPad />}
           {s.booted && <Tutorial />}
           {s.note && <Note text={s.note} />}
           <div className="sheet-tabs">
@@ -254,6 +265,12 @@ function Cabinet() {
   const toDisp = (m: number) => (u === 'in' ? +(m / 0.0254).toFixed(3) : +(m * 1000).toFixed(2));
   const fromDisp = (v: number) => (u === 'in' ? v * 0.0254 : v / 1000);
   const shape = SHAPES.find((d) => d.kind === custom.kind)!;
+  const [find, setFind] = useState('');
+  const words = find.toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = PRESETS.map((p, i) => ({ p, i })).filter(({ p }) => {
+    const text = `${p.name} ${materialByKey(p.material).name} ${SHAPES.find((d) => d.kind === p.kind)?.name ?? ''}`.toLowerCase();
+    return words.every((w) => text.includes(w));
+  });
 
   useEffect(() => {
     if (!s.ready || problem) return setCMass(null);
@@ -276,8 +293,11 @@ function Cabinet() {
       <EngineKit />
       <h3>Stock</h3>
       <p className="muted small">Click a part to drop it on the bench where you are looking.</p>
+      <label className="vh" htmlFor="stock-search">Search stock</label>
+      <input id="stock-search" className="search" type="search" placeholder="Search: steel, bar, ball…" value={find} onChange={(e) => setFind(e.target.value)} />
+      {!shown.length && <p className="muted small">No stock matches “{find}”. Try a material or a shape, or cut your own below.</p>}
       <ul className="drawer">
-        {PRESETS.map((p, i) => {
+        {shown.map(({ p, i }) => {
           const m = materialByKey(p.material);
           return (
             <li key={p.name}>
@@ -392,10 +412,16 @@ function Inspector({ uid }: { uid: number }) {
         <div><dt>Bounce (restitution)</dt><dd>{Math.min(m.restitution, 0.35).toFixed(2)}</dd></div>
       </dl>
       <div className="row">
+        <button onClick={() => turnSelected(15)} title="R">Turn 15°</button>
+        <button onClick={() => turnSelected(-15)} title="Shift+R">Turn back</button>
+        <button onClick={tipSelected} title="T">Tip over</button>
+      </div>
+      <div className="row">
         <button onClick={focusSelected} title="F">Focus</button>
+        <button onClick={() => void duplicateSelected()} title="Ctrl+D">Duplicate</button>
         <button className="danger" onClick={removeSelected} title="Delete">Remove</button>
       </div>
-      <p className="muted small">Drag the part to pick it up. Hold Shift while dragging to lift it, or use the mouse wheel. Let go mid-swing to throw it.</p>
+      <p className="muted small">Drag the part to pick it up. Hold Shift while dragging to lift it, or use the mouse wheel. Let go mid-swing to throw it. Drag the blue ring round it to turn it; with Snap on it turns in 15° steps and lands square on the grid.</p>
     </div>
   );
 }
@@ -416,7 +442,41 @@ function Hud() {
         <span className="hide-sm">Kernel <b>{(snap.stepsPerSec / 1000).toFixed(1)}k steps/s</b></span>
       </div>
       {fallen > 0 && <button className="primary" onClick={putBackFallen}>Put {fallen} fallen part{fallen > 1 ? 's' : ''} back on the bench</button>}
-      <p className="hint">Drag a part to pick it up · drag empty space to orbit · right-drag or Shift-drag to pan · scroll to zoom</p>
+      <p className="hint">{s.tool === 'measure'
+        ? 'Tape: click two points on the bench or a part to measure between them · a third click starts again · Esc to put the tape away'
+        : 'Drag a part to pick it up · drag the blue ring to turn it · drag empty space to orbit · right-drag or Shift-drag to pan · scroll to zoom'}</p>
+    </div>
+  );
+}
+
+/** The bench tools: the hand, the tape measure, snapping and the lamp. */
+function ToolPad() {
+  const s = useStore();
+  const [lamp, setLampOpen] = useState(false);
+  return (
+    <div className="toolpad" role="toolbar" aria-label="Bench tools">
+      <div className="seg vert" role="group" aria-label="Tool">
+        <button className={s.tool === 'hand' ? 'on' : ''} aria-pressed={s.tool === 'hand'} onClick={() => setTool('hand')} title="Hand: pick parts up and turn them">Hand</button>
+        <button className={s.tool === 'measure' ? 'on' : ''} aria-pressed={s.tool === 'measure'} onClick={() => setTool(s.tool === 'measure' ? 'hand' : 'measure')} title="Tape measure (M)">Tape</button>
+      </div>
+      <button className={s.snap ? 'on' : ''} aria-pressed={s.snap} onClick={() => setSnap(!s.snap)} title="Snap to the grid and to 15° (N)">Snap</button>
+      <button className={lamp ? 'on' : ''} aria-expanded={lamp} onClick={() => setLampOpen(!lamp)} title="Bench lamp">Lamp</button>
+      {lamp && (
+        <div className="popover" role="group" aria-label="Bench lamp">
+          <label className="switch">
+            <input type="checkbox" checked={s.lamp.on} onChange={(e) => setLamp(e.target.checked)} />
+            <span>Lamp {s.lamp.on ? 'on' : 'off'}</span>
+          </label>
+          <label htmlFor="lamp-power">Brightness</label>
+          <input id="lamp-power" type="range" min={0.1} max={1.5} step={0.05} value={s.lamp.power} disabled={!s.lamp.on}
+            onChange={(e) => setLamp(true, Number(e.target.value))} />
+          <span className="muted small">{Math.round(s.lamp.power * 100)} %</span>
+          <div className="row">
+            <button onClick={() => viewRef()?.aimLamp('engine')}>Aim at the engine</button>
+            <button onClick={() => viewRef()?.aimLamp('view')}>Aim where I'm looking</button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -451,6 +511,11 @@ function Help() {
     ['Drag a kit part near its place on the engine', 'A green ghost shows where it goes; let go to fit it'],
     ['Hold S', 'Crank the engine with the starter motor'],
     ['C / E', 'Cutaway on or off / look at the engine'],
+    ['Drag the blue ring / R, Shift+R', 'Turn the selected part (15° a press)'],
+    ['T', 'Tip the selected part over a quarter turn'],
+    ['Ctrl+D', 'Duplicate the selected piece of stock'],
+    ['M', 'Tape measure: click two points to measure between them'],
+    ['N', 'Snap to the grid and to 15° when placing, turning and measuring'],
   ];
   return (
     <div className="modal" role="dialog" aria-modal="true" aria-labelledby="help-title" onClick={() => useStore.setState({ help: false })}>
@@ -554,6 +619,12 @@ function KitInspector({ uid }: { uid: number }) {
         )}
         <button onClick={focusSelected} title="F">Focus</button>
       </div>
+      {!fitted && (
+        <div className="row">
+          <button onClick={() => turnSelected(15)} title="R">Turn 15°</button>
+          <button onClick={tipSelected} title="T">Tip over</button>
+        </div>
+      )}
       {why && <p className="warn">{why}</p>}
       {!fitted && !why && <p className="muted small">Or drag it to the engine: a green ghost shows where it goes, and it fits when you let go.</p>}
       {fitted && k.kind === SLOT.flywheel && <p className="muted small">Grab the flywheel rim and drag to turn the engine over by hand.</p>}

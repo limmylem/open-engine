@@ -24,10 +24,15 @@ function rod(a: THREE.Vector3, b: THREE.Vector3, r: number, mat: THREE.Material)
   return m;
 }
 
+/** The bench lamp's brightness when turned up full (candela-ish, for the spot light). */
+const LAMP_POWER = 9;
+
 export interface Workshop {
   group: THREE.Group;
   sun: THREE.DirectionalLight;
   lamp: THREE.SpotLight;
+  aimLamp: (at: THREE.Vector3) => void;
+  setLamp: (on: boolean, power: number) => void;
 }
 
 export function buildWorkshop(b: Bench): Workshop {
@@ -167,20 +172,32 @@ export function buildWorkshop(b: Bench): Workshop {
     j.position.copy(p);
     g.add(j);
   }
-  const shadeTarget = new THREE.Vector3(0.2, topY, 0.15);
   const shade = new THREE.Mesh(new THREE.ConeGeometry(0.085, 0.13, 32, 1, true), std({ color: '#1f3b5c', roughness: 0.4, metalness: 0.3, side: THREE.DoubleSide }));
   shade.position.copy(p2);
-  shade.lookAt(shadeTarget);
-  shade.rotateX(-Math.PI / 2);
   shade.castShadow = true;
   g.add(shade);
-  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 12), new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffe7c2').multiplyScalar(3) }));
-  bulb.position.copy(p2).addScaledVector(new THREE.Vector3().subVectors(shadeTarget, p2).normalize(), 0.03);
+  const bulbMat = new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffe7c2').multiplyScalar(3) });
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.03, 16, 12), bulbMat);
   g.add(bulb);
 
-  const lamp = new THREE.SpotLight('#ffd9a8', 9, 0, 0.62, 0.55, 2);
-  lamp.position.copy(bulb.position);
-  lamp.target.position.copy(shadeTarget);
+  const lamp = new THREE.SpotLight('#ffd9a8', LAMP_POWER, 0, 0.62, 0.55, 2);
+  /** Swing the shade (on its ball joint) to shine on a point of the bench. */
+  const aimLamp = (at: THREE.Vector3) => {
+    shade.position.copy(p2);
+    shade.lookAt(at);
+    shade.rotateX(-Math.PI / 2);
+    bulb.position.copy(p2).addScaledVector(new THREE.Vector3().subVectors(at, p2).normalize(), 0.03);
+    lamp.position.copy(bulb.position);
+    lamp.target.position.copy(at);
+    lamp.target.updateMatrixWorld();
+  };
+  /** Switch the lamp on or off, at a fraction of its full brightness. */
+  const setLamp = (on: boolean, power: number) => {
+    lamp.visible = on;
+    lamp.intensity = LAMP_POWER * power;
+    bulbMat.color.set('#ffe7c2').multiplyScalar(on ? 1 + 2 * Math.min(power, 1.5) : 0.35);
+  };
+  aimLamp(new THREE.Vector3(0.2, topY, 0.15));
   lamp.castShadow = true;
   lamp.shadow.mapSize.set(1024, 1024);
   lamp.shadow.bias = -0.0002;
@@ -206,7 +223,7 @@ export function buildWorkshop(b: Bench): Workshop {
   g.add(fill);
   g.add(new THREE.HemisphereLight('#fff1dc', '#6b5a48', 0.45));
 
-  return { group: g, sun, lamp };
+  return { group: g, sun, lamp, aimLamp, setLamp };
 }
 
 function addTools(g: THREE.Group, cy: number, z: number) {

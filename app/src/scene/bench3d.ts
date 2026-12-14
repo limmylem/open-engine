@@ -4,11 +4,11 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import type { KernelClient } from '../kernel/client';
 import type { Bench } from '../kernel/protocol';
 import { decodeState, kindOf, MOVING, SLOT, partCode, type EngineInfo } from '../engine/kit';
-import type { PartSpec, Units } from '../parts/catalog';
+import { fmtLen, type PartSpec, type Units } from '../parts/catalog';
 import { CadCamera, type CamState } from './camera';
 import { CUTAWAY_KINDS, cutZ, standMark } from './engine';
 import { disposeObject, materialsOf, partMesh } from './parts';
-import { buildGrid, buildWorkshop } from './workshop';
+import { buildGrid, buildWorkshop, type Workshop } from './workshop';
 
 /** Where a held part would go if let go now. */
 export interface SnapHint {
@@ -22,6 +22,22 @@ export interface ViewCallbacks {
   snap?(uid: number, hand: THREE.Vector3, aim: THREE.Ray | null): SnapHint | null;
   /** The part was let go over its socket. */
   fit?(uid: number): void;
+  /** A loose part the hand can turn with the ring (not fitted to the engine). */
+  turnable?(uid: number): boolean;
+}
+
+/** What a left-drag on the bench does: the hand picks parts up; the tape measures. */
+export type Tool = 'hand' | 'measure';
+
+/** Snap steps: a grid square (10 mm or 1/4 in) and 15°. */
+const snapStep = (u: Units) => (u === 'mm' ? 0.01 : 0.0254 / 4);
+const SNAP_TURN = Math.PI / 12;
+
+/** The heading of a body about the vertical: where its own x axis (or z, standing up) points. */
+function heading(q: THREE.Quaternion): number {
+  const v = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
+  if (Math.hypot(v.x, v.z) < 0.3) v.set(0, 0, 1).applyQuaternion(q);
+  return Math.atan2(-v.z, v.x);
 }
 
 interface PartView {
@@ -73,7 +89,7 @@ export class Bench3D {
   private hovered: PartView | null = null;
   private ray = new THREE.Raycaster();
   private pointers = new Map<number, { x: number; y: number }>();
-  private mode: 'none' | 'orbit' | 'pan' | 'grab' | 'pending' = 'none';
+  private mode: 'none' | 'orbit' | 'pan' | 'grab' | 'pending' | 'turn' = 'none';
   private pending: Pending | null = null;
   private grab: { view: PartView; local: THREE.Vector3; height: number; vertical: boolean; target: THREE.Vector3; turn: THREE.Plane | null; aim: THREE.Ray | null } | null = null;
   private pinch = 0;
@@ -96,6 +112,16 @@ export class Bench3D {
   private stand: THREE.Group | null = null;
   /** Half the width of the kit laid out on the bench, for framing it. */
   private kitSpan = 0.42;
+  private ws: Workshop;
+  private tool: Tool = 'hand';
+  private snapOn = false;
+  /** The tape: two ends on the bench or a part, the line between them and its label. */
+  private tape: { a: THREE.Vector3 | null; b: THREE.Vector3 | null; live: boolean; line: THREE.Line; ends: THREE.Mesh[]; el: HTMLDivElement };
+  private measureDown = false;
+  /** The turning ring round a selected loose part, and a turn in progress. */
+  private ring: THREE.Mesh;
+  private turning: { view: PartView; p: THREE.Vector3; q: THREE.Quaternion; from: number; y: number } | null = null;
+  private squaring: { kid: number; until: number; first: boolean } | null = null;
 
   constructor(host: HTMLElement, kernel: KernelClient, bench: Bench, cb: ViewCallbacks, cam?: CamState) {
     this.host = host;
@@ -125,6 +151,7 @@ export class Bench3D {
     this.scene.background = new THREE.Color('#1c1915');
 
     const ws = buildWorkshop(bench);
+    this.ws = ws;
     this.scene.add(ws.group);
     this.setGrid(true, 'mm');
 
@@ -138,6 +165,28 @@ export class Bench3D {
       o.renderOrder = 10;
       this.scene.add(o);
     }
+
+    // The tape measure.
+    const tapeMat = new THREE.LineBasicMaterial({ color: '#d9a400', depthTest: false, transparent: true });
+    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]), tapeMat);
+    const endMat = new THREE.MeshBasicMaterial({ color: '#d9a400', depthTest: false, transparent: true });
+    const ends = [0, 1].map(() => new THREE.Mesh(new THREE.SphereGeometry(0.004, 16, 12), endMat));
+    const tag = document.createElement('div');
+    tag.className = 'tag tape';
+    tag.setAttribute('role', 'status');
+    host.appendChild(tag);
+    for (const o of [line, ...ends]) {
+      o.visible = false;
+      o.renderOrder = 11;
+      this.scene.add(o);
+    }
+    this.tape = { a: null, b: null, live: false, line, ends, el: tag };
+    // The ring you drag to turn a loose part about the vertical.
+    this.ring = new THREE.Mesh(new THREE.TorusGeometry(1, 0.035, 8, 96), new THREE.MeshBasicMaterial({ color: '#2f72c4', depthTest: false, transparent: true, opacity: 0.85 }));
+    this.ring.rotation.x = Math.PI / 2;
+    this.ring.visible = false;
+    this.ring.renderOrder = 12;
+    this.scene.add(this.ring);
 
     el.addEventListener('pointerdown', this.onDown);
     el.addEventListener('pointermove', this.onMove);
@@ -217,6 +266,142 @@ export class Bench3D {
     }
     this.stand = standMark(info, this.bench.topY);
     this.scene.add(this.stand);
+  }
+
+  // ---------- the lamp, tools and snapping ----------
+
+  setLamp(on: boolean, power: number) {
+    this.ws.setLamp(on, power);
+  }
+
+  /** Point the bench lamp at a spot on the bench: the engine stand, or where you are looking. */
+  aimLamp(at: 'engine' | 'view') {
+    const c = this.engineInfo?.center;
+    const t = this.cad.goal.target;
+    const p = at === 'engine' && c ? new THREE.Vector3(c[0], this.bench.topY + 0.08, c[2]) : new THREE.Vector3(t[0], this.bench.topY, t[2]);
+    p.x = THREE.MathUtils.clamp(p.x, -1.1, 1.1);
+    p.z = THREE.MathUtils.clamp(p.z, -0.5, 0.55);
+    this.ws.aimLamp(p);
+  }
+
+  setTool(t: Tool) {
+    this.tool = t;
+    if (t !== 'measure') this.clearTape();
+    this.renderer.domElement.style.cursor = t === 'measure' ? 'crosshair' : 'default';
+  }
+
+  setSnap(on: boolean) {
+    this.snapOn = on;
+  }
+
+  clearTape() {
+    this.tape.a = this.tape.b = null;
+    this.tape.live = false;
+  }
+
+  /** The tape's length and its run along each axis, m (null until both ends are down). */
+  get tapeReading(): { d: number; dx: number; dy: number; dz: number } | null {
+    const { a, b, live } = this.tape;
+    if (!a || !b || live) return null;
+    return { d: a.distanceTo(b), dx: Math.abs(b.x - a.x), dy: Math.abs(b.y - a.y), dz: Math.abs(b.z - a.z) };
+  }
+
+  /** Put down an end of the tape (a third click starts a new measurement). */
+  private tapePoint(e: { clientX: number; clientY: number }, live: boolean) {
+    const hit = this.pickPart(e);
+    let p = hit?.point ?? null;
+    if (!hit) {
+      p = this.ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -this.bench.topY), new THREE.Vector3());
+      if (p && this.snapOn) {
+        const st = snapStep(this.units);
+        p.x = Math.round(p.x / st) * st;
+        p.z = Math.round(p.z / st) * st;
+      }
+    }
+    if (!p) return;
+    const t = this.tape;
+    if (live) {
+      if (t.a && (!t.b || t.live)) {
+        t.b = p;
+        t.live = true;
+      }
+      return;
+    }
+    if (!t.a || (t.b && !t.live)) {
+      t.a = p;
+      t.b = null;
+    } else {
+      t.b = p;
+    }
+    t.live = false;
+  }
+
+  private updateTape() {
+    const t = this.tape;
+    const show = this.tool === 'measure' && !!t.a;
+    t.ends[0].visible = show;
+    t.line.visible = t.ends[1].visible = show && !!t.b;
+    if (!show) {
+      t.el.style.visibility = 'hidden';
+      return;
+    }
+    t.ends[0].position.copy(t.a!);
+    if (!t.b) {
+      t.el.style.visibility = 'hidden';
+      return;
+    }
+    t.ends[1].position.copy(t.b);
+    const pos = t.line.geometry.getAttribute('position') as THREE.BufferAttribute;
+    pos.setXYZ(0, t.a!.x, t.a!.y, t.a!.z);
+    pos.setXYZ(1, t.b.x, t.b.y, t.b.z);
+    pos.needsUpdate = true;
+    t.line.geometry.computeBoundingSphere();
+    const m = t.a!.clone().lerp(t.b, 0.5).project(this.camera);
+    if (m.z > 1) {
+      t.el.style.visibility = 'hidden';
+      return;
+    }
+    const u = this.units, d = u === 'in' ? 3 : 1;
+    const dx = Math.abs(t.b.x - t.a!.x), dy = Math.abs(t.b.y - t.a!.y), dz = Math.abs(t.b.z - t.a!.z);
+    t.el.innerHTML = `<b>${fmtLen(t.a!.distanceTo(t.b), u, d)}</b><span>across ${fmtLen(dx, u, d)} · up ${fmtLen(dy, u, d)} · deep ${fmtLen(dz, u, d)}</span>`;
+    const w = this.host.clientWidth, h = this.host.clientHeight;
+    t.el.style.visibility = 'visible';
+    t.el.style.transform = `translate(${((m.x + 1) / 2) * w}px, ${((1 - m.y) / 2) * h}px) translate(-50%, calc(-100% - 8px))`;
+  }
+
+  /** Show the turning ring round the selected part when the hand can turn it. */
+  private updateRing() {
+    const v = this.turning?.view ?? this.selected;
+    const on = this.tool === 'hand' && !!v && !this.grab && !v.fixed && (this.cb.turnable?.(v.uid) ?? true);
+    this.ring.visible = on;
+    if (!on || !v) return;
+    const box = new THREE.Box3().setFromObject(v.mesh);
+    const size = box.getSize(new THREE.Vector3());
+    const r = Math.max(0.035, 0.5 * Math.hypot(size.x, size.z) + 0.02);
+    this.ring.position.set(v.mesh.position.x, Math.max(box.min.y + 0.004, this.bench.topY + 0.003), v.mesh.position.z);
+    this.ring.scale.setScalar(r);
+  }
+
+  /** Turn the selected loose part about the vertical by a step (radians), where it lies. */
+  turnSelected(by: number) {
+    const v = this.selected;
+    if (!v || v.fixed || !(this.cb.turnable?.(v.uid) ?? true)) return;
+    const s = this.kernel.snap.bodies.get(v.kid);
+    if (!s) return;
+    const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), by).multiply(new THREE.Quaternion(...s.q));
+    this.kernel.setState(v.kid, { p: [s.p[0], s.p[1] + 0.001, s.p[2]], q: [q.x, q.y, q.z, q.w] });
+  }
+
+  /** Tip the selected loose part over a quarter turn, about the horizontal axis across the view. */
+  tipSelected() {
+    const v = this.selected;
+    if (!v || v.fixed || !(this.cb.turnable?.(v.uid) ?? true)) return;
+    const s = this.kernel.snap.bodies.get(v.kid);
+    if (!s) return;
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).setY(0).normalize();
+    const q = new THREE.Quaternion().setFromAxisAngle(right, Math.PI / 2).multiply(new THREE.Quaternion(...s.q));
+    const lift = new THREE.Box3().setFromObject(v.mesh).getSize(new THREE.Vector3()).length() / 2;
+    this.kernel.setState(v.kid, { p: [s.p[0], Math.max(s.p[1], this.bench.topY + lift + 0.005), s.p[2]], q: [q.x, q.y, q.z, q.w] });
   }
 
   /** How wide the kit laid out on the bench is (half its width, m), for the bench view. */
@@ -409,8 +594,11 @@ export class Bench3D {
     this.animateEngine();
     this.updateGrabVisual();
     this.updateSnap();
+    this.updateRing();
+    this.square();
     this.renderer.render(this.scene, this.camera);
     this.updateTag();
+    this.updateTape();
   };
 
   private updateTag() {
@@ -483,6 +671,27 @@ export class Bench3D {
       this.mode = e.button === 2 && !e.shiftKey ? 'orbit' : 'pan';
       return;
     }
+    if (this.tool === 'measure') {
+      // A click puts down an end of the tape; a drag still turns the view.
+      this.mode = 'orbit';
+      this.measureDown = true;
+      return;
+    }
+    if (this.ring.visible && this.selected) {
+      this.ray.setFromCamera(this.ndc(e), this.camera);
+      if (this.ray.intersectObject(this.ring, false).length) {
+        const v = this.selected;
+        const s = this.kernel.snap.bodies.get(v.kid);
+        const y = this.ring.position.y;
+        const at = this.ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -y), new THREE.Vector3());
+        if (s && at) {
+          this.turning = { view: v, p: new THREE.Vector3(...s.p), q: new THREE.Quaternion(...s.q), from: Math.atan2(-(at.z - s.p[2]), at.x - s.p[0]), y };
+          this.mode = 'turn';
+          this.renderer.domElement.style.cursor = 'grabbing';
+          return;
+        }
+      }
+    }
     const hit = this.pickPart(e);
     if (hit && hit.view.fixed) {
       // A bolted part: clicking selects it, dragging turns the view.
@@ -510,7 +719,9 @@ export class Bench3D {
   private onMove = (e: PointerEvent) => {
     const prev = this.pointers.get(e.pointerId);
     if (!prev) {
-      if (e.pointerType === 'mouse') this.hover(e);
+      if (this.tool === 'measure') {
+        if (this.tape.a && (!this.tape.b || this.tape.live)) this.tapePoint(e, true);
+      } else if (e.pointerType === 'mouse') this.hover(e);
       return;
     }
     const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
@@ -540,16 +751,41 @@ export class Bench3D {
           this.moveGrab(e);
         }
         break;
+      case 'turn': {
+        const t = this.turning;
+        if (!t) break;
+        this.ray.setFromCamera(this.ndc(e), this.camera);
+        const at = this.ray.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 1, 0), -t.y), new THREE.Vector3());
+        if (!at) break;
+        let by = Math.atan2(-(at.z - t.p.z), at.x - t.p.x) - t.from;
+        if (this.snapOn) {
+          // Square up to the nearest 15° heading, not 15° from wherever it lay.
+          const h = heading(t.q) + by;
+          by += Math.round(h / SNAP_TURN) * SNAP_TURN - h;
+        }
+        const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), by).multiply(t.q);
+        this.kernel.setState(t.view.kid, { p: [t.p.x, t.p.y + 0.0005, t.p.z], q: [q.x, q.y, q.z, q.w] });
+        break;
+      }
     }
   };
 
   private onUp = (e: PointerEvent) => {
     this.pointers.delete(e.pointerId);
+    if (this.measureDown && !this.downAt.moved && e.button === 0) {
+      this.ray.setFromCamera(this.ndc(e), this.camera);
+      this.tapePoint(e, false);
+    }
+    this.measureDown = false;
+    if (this.mode === 'turn') {
+      this.turning = null;
+      this.renderer.domElement.style.cursor = 'default';
+    }
     if (this.mode === 'pending' && this.pending) {
       this.cb.select(this.pending.view.uid);
     } else if (this.mode === 'grab') {
       this.endGrab();
-    } else if (this.mode === 'orbit' && !this.downAt.moved && e.button === 0) {
+    } else if (this.mode === 'orbit' && !this.downAt.moved && e.button === 0 && this.tool === 'hand') {
       this.cb.select(this.fixedDown);
     }
     this.fixedDown = null;
@@ -627,6 +863,12 @@ export class Bench3D {
     p.z = THREE.MathUtils.clamp(p.z, this.bench.wallZ + 0.03, 3);
     p.y = THREE.MathUtils.clamp(p.y, 0.02, 1.9);
     if (g.vertical) g.height = p.y;
+    else if (this.snapOn && !g.turn) {
+      // The hand moves a grid square at a time.
+      const st = snapStep(this.units);
+      p.x = Math.round(p.x / st) * st;
+      p.z = Math.round(p.z / st) * st;
+    }
     g.target.copy(p);
     this.kernel.target([p.x, p.y, p.z]);
   }
@@ -637,7 +879,53 @@ export class Bench3D {
     this.kernel.release();
     this.renderer.domElement.style.cursor = 'default';
     if (g && this.snapping && this.ghost?.uid === g.view.uid) this.cb.fit?.(g.view.uid);
+    else if (g && this.snapOn && !g.turn) this.place(g.view);
     this.clearGhost();
+  }
+
+  /** Let go with snapping on: the part is levelled (the axis of its own nearest to vertical
+   *  made vertical, so it lies on a face), set down over the nearest grid point at the nearest
+   *  15°, and squared up again once it has come to rest. */
+  private place(v: PartView) {
+    const s = this.kernel.snap.bodies.get(v.kid);
+    if (!s) return;
+    const q0 = new THREE.Quaternion(...s.q);
+    const up = new THREE.Vector3(0, 1, 0);
+    let best = new THREE.Vector3(0, 1, 0), dot = -1;
+    for (const a of [new THREE.Vector3(1, 0, 0), new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)]) {
+      const w = a.applyQuaternion(q0);
+      if (Math.abs(w.y) > dot) {
+        dot = Math.abs(w.y);
+        best = w.y < 0 ? w.negate() : w;
+      }
+    }
+    const level = new THREE.Quaternion().setFromUnitVectors(best, up).multiply(q0);
+    // Lower it to just above the bench, unless it is over another part.
+    const box = new THREE.Box3().setFromObject(v.mesh);
+    const over = [...this.views.values()].some((o) => o !== v && new THREE.Box3().setFromObject(o.mesh).intersectsBox(box.clone().expandByVector(new THREE.Vector3(0, 0.3, 0))));
+    const y = over ? s.p[1] : s.p[1] - (box.min.y - this.bench.topY) + 0.002;
+    this.kernel.setState(v.kid, { p: [s.p[0], y, s.p[2]], q: [level.x, level.y, level.z, level.w] });
+    this.squaring = { kid: v.kid, until: performance.now() + 5000, first: true };
+  }
+
+  /** Square a placed part up on the grid once it lies still (a pure slide and turn on the bench). */
+  private square() {
+    const t = this.squaring;
+    if (!t) return;
+    const s = this.kernel.snap.bodies.get(t.kid);
+    if (!s || performance.now() > t.until) {
+      this.squaring = null;
+      return;
+    }
+    const still = Math.hypot(...s.v) < 0.002 && Math.hypot(...s.w) < 0.05;
+    if (!still) return;
+    const st = snapStep(this.units);
+    const q0 = new THREE.Quaternion(...s.q);
+    const h = heading(q0);
+    const q = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.round(h / SNAP_TURN) * SNAP_TURN - h).multiply(q0);
+    this.kernel.setState(t.kid, { p: [Math.round(s.p[0] / st) * st, s.p[1] + 0.0002, Math.round(s.p[2] / st) * st], q: [q.x, q.y, q.z, q.w] });
+    // Once more after that has settled, then done.
+    this.squaring = t.first ? { ...t, first: false, until: Math.min(t.until, performance.now() + 1500) } : null;
   }
 
   private clearGhost() {

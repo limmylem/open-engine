@@ -302,3 +302,26 @@ fieldset.layouts small { color: var(--muted); font-size: 13px; }
 .design .facts { margin-bottom: 8px; }
 .design button.wide { margin-top: 8px; }
 .tut .stock { font-size: 14px; padding: 8px 10px; border-radius: 8px; background: var(--hover); margin: 0 0 10px; display: grid; gap: 6px; justify-items: start; }
+
+/* Sprint 4: bench tools (hand, tape, snap, lamp), the tape's label and stock search */
+.toolpad { position: absolute; right: 12px; top: 58px; display: flex; gap: 4px; align-items: flex-start; flex-wrap: wrap; justify-content: flex-end; z-index: 2; }
+.toolpad > button, .toolpad .seg button { background: var(--overlay); min-height: 36px; font-size: 14px; }
+.toolpad .seg button.on, .toolpad > button.on { background: var(--ink); color: var(--panel); }
+.toolpad .seg button:first-child { border-radius: 8px 0 0 8px; }
+.toolpad .seg button:last-child { border-radius: 0 8px 8px 0; margin-left: -1px; }
+.popover {
+  position: absolute; right: 0; top: calc(100% + 6px); width: 260px; display: grid; gap: 6px; padding: 12px;
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+}
+.popover .row { display: grid; gap: 6px; }
+.popover input[type='range'] { width: 100%; accent-color: var(--accent); }
+.switch { display: flex; align-items: center; gap: 8px; font-weight: 600; min-height: 32px; }
+.switch input { width: 18px; height: 18px; accent-color: var(--accent); }
+.tag.tape { flex-direction: column; gap: 0; align-items: center; border: 1px solid #d9a400; }
+.tag.tape span { font-size: 12px; color: var(--muted); }
+input.search {
+  width: 100%; min-height: 40px; margin: 0 0 8px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--field);
+}
+@media (max-width: 760px) {
+  .toolpad { top: 8px; right: 8px; }
+}
