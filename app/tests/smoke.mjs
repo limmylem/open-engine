@@ -173,9 +173,12 @@ if (Math.abs(designed - 6.662) > 0.01) fail('the flywheel template does not weig
 if (!spun.id || Math.abs(spun.rpm - 300) > 3) fail('the motorised joint did not bring the flywheel to 300 rpm');
 
 // Phone layout.
+// The bench page is still running a twin and a flywheel: close it, so the phone page has the
+// machine to itself (CI runners are small).
+await page.close();
 const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
 phone.on('pageerror', (e) => errors.push(String(e)));
-await phone.goto(URL);
+await phone.goto(URL, { waitUntil: 'domcontentloaded' });
 await phone.waitForFunction(() => window.__oe?.store.getState().ready, null, { timeout: 90000 });
 await phone.waitForTimeout(1500);
 await phone.screenshot({ path: `${SHOTS}/phone.png` });
