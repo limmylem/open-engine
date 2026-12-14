@@ -67,6 +67,52 @@ export interface State {
   lamp: { on: boolean; power: number };
   /** Designs saved from the Part Studio. */
   myParts: PartDesign[];
+  /** Joints between parts (and the bench). */
+  joints: JointRec[];
+  /** Joint tool: origins picked so far, then the joint being set up. */
+  jointPicks: JointPick[];
+  jointDraft: JointDraft | null;
+}
+
+type V3 = [number, number, number];
+
+/** 0 rigid, 1 revolute, 2 slider (the kernel's codes). */
+export type JointKind = 0 | 1 | 2;
+export const JOINT_NAMES = ['Rigid', 'Revolute', 'Slider'] as const;
+
+export interface JointRec {
+  /** Kernel joint id. */
+  id: number;
+  kind: JointKind;
+  /** Part uids; 0 is the bench. */
+  a: number;
+  b: number;
+  /** Anchor and axis in part a's body frame (the world's for the bench). */
+  la: V3;
+  axa: V3;
+  /** Drive: rpm (revolute) or mm/s (slider), up to `max` N·m or N. */
+  motor: { on: boolean; speed: number; max: number };
+}
+
+export interface JointPick {
+  /** null: the bench. */
+  uid: number | null;
+  p: V3;
+  axis: V3;
+  kind: 'face' | 'round' | 'bench';
+}
+
+export interface JointDraft {
+  a: JointPick;
+  b: JointPick;
+  /** Where part b was before the joint moved it. */
+  from: Pose;
+  kind: JointKind;
+  flip: boolean;
+  /** Along a's axis, m. */
+  offset: number;
+  /** About a's axis, degrees. */
+  angle: number;
 }
 
 export const useStore = create<State>(() => ({
@@ -94,6 +140,9 @@ export const useStore = create<State>(() => ({
   snap: false,
   lamp: { on: true, power: 1 },
   myParts: [],
+  joints: [],
+  jointPicks: [],
+  jointDraft: null,
 }));
 
 const set = useStore.setState;
@@ -171,6 +220,12 @@ function despawn(uids: number[]): Item[] {
   kernel.remove(recs.map((r) => r.kid));
   recs.forEach((r) => view.removePart(r.uid));
   set((s) => ({ parts: s.parts.filter((p) => !uids.includes(p.uid)), selected: s.selected != null && uids.includes(s.selected) ? null : s.selected }));
+  // The kernel dropped their joints with them.
+  if (get().joints.some((j) => uids.includes(j.a) || uids.includes(j.b))) {
+    set((s) => ({ joints: s.joints.filter((j) => !uids.includes(j.a) && !uids.includes(j.b)) }));
+    regroup();
+  }
+  if (get().jointDraft || get().jointPicks.length) cancelJoint();
   return items;
 }
 
@@ -204,7 +259,7 @@ export function clearBench() {
     // The engine comes apart with everything else; this cannot be undone.
     kernel.clear();
     get().parts.forEach((p) => view.removePart(p.uid));
-    set({ parts: [], selected: null, past: [], future: [], note: null });
+    set({ parts: [], selected: null, past: [], future: [], note: null, joints: [] });
     return;
   }
   removeParts(get().parts.map((p) => p.uid));
@@ -284,6 +339,7 @@ export function putBackFallen() {
 }
 
 export function setTool(tool: Tool) {
+  if (tool !== 'joint' && (get().jointPicks.length || get().jointDraft)) cancelJoint();
   set({ tool });
   view.setTool(tool);
 }
@@ -327,6 +383,190 @@ export function focusSelected() {
   const s = get();
   const rec = s.parts.find((p) => p.uid === s.selected);
   view.focus(rec?.uid ?? null, rec ? extent(rec.spec) : 0);
+}
+
+// ---------- joints ----------
+
+const v3 = (v: THREE.Vector3): V3 => [v.x, v.y, v.z];
+const vec = (v: V3) => new THREE.Vector3(v[0], v[1], v[2]);
+
+/** A part the joint tool can join: loose, and not one of the engine kit's (those fit to the stand). */
+export function jointable(uid: number): boolean {
+  const r = get().parts.find((p) => p.uid === uid);
+  return !!r && !r.fitted && r.spec.kit == null;
+}
+
+const partName2 = (uid: number) => (uid === 0 ? 'the bench' : get().parts.find((p) => p.uid === uid)?.spec.name ?? 'a part');
+
+/** The joint tool picked an origin: the first is on the part that stays put, the second on the one that moves. */
+export function jointPick(o: { p: THREE.Vector3; axis: THREE.Vector3; kind: JointPick['kind'] }, uid: number | null) {
+  const pick: JointPick = { uid, p: v3(o.p), axis: v3(o.axis), kind: o.kind };
+  const picks = get().jointPicks;
+  if (get().jointDraft) cancelJoint();
+  if (!picks.length || get().jointDraft) {
+    set({ jointPicks: [pick], note: null });
+    view.setJointMarks([o]);
+    return;
+  }
+  let [a, b] = [picks[0], pick];
+  if (a.uid === b.uid) {
+    set({ note: a.uid == null ? 'Pick a face on a part as well as the bench.' : 'Pick the second origin on a different part.' });
+    return;
+  }
+  // The bench always stays put.
+  if (b.uid == null) [a, b] = [b, a];
+  const kid = get().parts.find((p) => p.uid === b.uid)?.kid;
+  const from = kid != null ? poseOf(kid) : null;
+  if (!from) return;
+  const round = a.kind === 'round' || b.kind === 'round';
+  set({ jointPicks: [a, b], jointDraft: { a, b, from, kind: round ? 1 : 0, flip: false, offset: 0, angle: 0 } });
+  previewJoint();
+}
+
+/** Where part b goes for the draft: its origin onto a's, axes opposed (faces meet) or, flipped, aligned. */
+function matePose(d: JointDraft): { pose: Pose; p: THREE.Vector3; axis: THREE.Vector3 } {
+  const zA = vec(d.a.axis).normalize(), zB = vec(d.b.axis).normalize();
+  const target = d.flip ? zA.clone() : zA.clone().negate();
+  const R = new THREE.Quaternion().setFromAxisAngle(zA, (d.angle * Math.PI) / 180).multiply(new THREE.Quaternion().setFromUnitVectors(zB, target));
+  const p = vec(d.a.p).addScaledVector(zA, d.offset);
+  const x = vec(d.from.p).sub(vec(d.b.p)).applyQuaternion(R).add(p);
+  const q = R.clone().multiply(new THREE.Quaternion(...d.from.q)).normalize();
+  return { pose: { p: v3(x), q: [q.x, q.y, q.z, q.w] }, p, axis: zA };
+}
+
+const partOf = (uid: number | null) => (uid == null ? null : get().parts.find((p) => p.uid === uid) ?? null);
+
+function previewJoint() {
+  const d = get().jointDraft;
+  const b = partOf(d?.b.uid ?? null);
+  if (!d || !b) return;
+  // While previewing, the two parts may overlap: they stop colliding with each other.
+  const a = partOf(d.a.uid);
+  const g = a ? groupOf(a.uid) || newGroup() : 0;
+  if (a && g) {
+    setGroup(a.uid, g);
+    setGroup(b.uid, g);
+  }
+  const m = matePose(d);
+  view.hold(b.kid, m.pose);
+  // The two origins now meet: one mark where the joint will be.
+  view.setJointMarks([{ p: m.p, axis: m.axis, kind: d.a.kind === 'round' ? 'round' : d.b.kind }]);
+}
+
+export function editJoint(patch: Partial<JointDraft>) {
+  const d = get().jointDraft;
+  if (!d) return;
+  set({ jointDraft: { ...d, ...patch } });
+  previewJoint();
+}
+
+export function cancelJoint() {
+  const d = get().jointDraft;
+  view.hold(null);
+  const b = partOf(d?.b.uid ?? null);
+  if (d && b) kernel.setState(b.kid, d.from);
+  set({ jointPicks: [], jointDraft: null });
+  view.setJointMarks([]);
+  regroup();
+}
+
+/** Make the drafted joint: part b moves into place and the kernel joins the two. */
+export async function makeJoint(): Promise<number | null> {
+  const d = get().jointDraft;
+  const a = partOf(d?.a.uid ?? null), b = partOf(d?.b.uid ?? null);
+  if (!d || !b) return null;
+  const { pose, p, axis } = matePose(d);
+  view.hold(null);
+  kernel.setState(b.kid, pose);
+  const id = (await kernel.call('fo_joint_add', d.kind, a?.kid ?? 0, b.kid, p.x, p.y, p.z, axis.x, axis.y, axis.z)) as number;
+  set({ jointPicks: [], jointDraft: null });
+  view.setJointMarks([]);
+  if (!id) {
+    set({ note: 'The kernel could not make that joint.' });
+    regroup();
+    return null;
+  }
+  const local = toLocal(a?.kid ?? 0, p, axis);
+  const rec: JointRec = { id, kind: d.kind, a: a?.uid ?? 0, b: b.uid, la: local.p, axa: local.axis, motor: { on: false, speed: d.kind === 2 ? 50 : 300, max: d.kind === 2 ? 50 : 5 } };
+  set((s) => ({ joints: [...s.joints, rec], note: `${JOINT_NAMES[d.kind]} joint: ${partName2(rec.b)} to ${partName2(rec.a)}.` }));
+  regroup();
+  setTool('hand');
+  select(b.uid);
+  return id;
+}
+
+/** A world point and axis in a body's own frame (the world's for the bench, kid 0). */
+function toLocal(kid: number, p: THREE.Vector3, axis: THREE.Vector3): { p: V3; axis: V3 } {
+  const f = kid ? view.bodyFrame(kid) : null;
+  if (!f) return { p: v3(p), axis: v3(axis) };
+  const inv = f.q.clone().invert();
+  return { p: v3(p.clone().sub(f.p).applyQuaternion(inv)), axis: v3(axis.clone().applyQuaternion(inv)) };
+}
+
+/** Fix the selected part to the bench where it is. */
+export async function groundSelected() {
+  const r = partOf(get().selected);
+  if (!r || !jointable(r.uid)) return;
+  const at = poseOf(r.kid);
+  if (!at) return;
+  const id = (await kernel.call('fo_joint_add', 0, 0, r.kid, ...at.p, 0, 1, 0)) as number;
+  if (!id) return;
+  set((s) => ({ joints: [...s.joints, { id, kind: 0, a: 0, b: r.uid, la: at.p, axa: [0, 1, 0], motor: { on: false, speed: 0, max: 0 } }] }));
+}
+
+export async function removeJoint(id: number) {
+  await kernel.call('fo_joint_remove', id);
+  set((s) => ({ joints: s.joints.filter((j) => j.id !== id) }));
+  regroup();
+}
+
+/** Drive a joint: rpm for a revolute joint, mm/s for a slider, up to max N·m or N. */
+export function setMotor(id: number, motor: JointRec['motor']) {
+  const j = get().joints.find((x) => x.id === id);
+  if (!j) return;
+  const speed = j.kind === 2 ? motor.speed / 1000 : (motor.speed * Math.PI) / 30;
+  // The limit first: while a joint has no motor the kernel keeps no speed for it.
+  void kernel.call('fo_joint_set', id, 1, motor.on ? Math.max(0, motor.max) : 0);
+  void kernel.call('fo_joint_set', id, 0, speed);
+  set((s) => ({ joints: s.joints.map((x) => (x.id === id ? { ...x, motor } : x)) }));
+}
+
+// Collision groups: parts joined together (directly or through others) do not collide with each other.
+const groups = new Map<number, number>();
+let groupSeq = 1000;
+const groupOf = (uid: number) => groups.get(uid) ?? 0;
+const newGroup = () => ++groupSeq;
+
+function setGroup(uid: number, g: number) {
+  if (groupOf(uid) === g) return;
+  const r = partOf(uid);
+  if (!r) return;
+  groups.set(uid, g);
+  void kernel.call('fo_set_group', r.kid, g);
+}
+
+/** Recompute the groups from the joints: one per set of joined parts. */
+function regroup() {
+  const parent = new Map<number, number>();
+  const find = (x: number): number => {
+    while (parent.get(x) !== undefined && parent.get(x) !== x) x = parent.get(x)!;
+    return x;
+  };
+  for (const j of get().joints) {
+    if (!j.a) continue;
+    for (const u of [j.a, j.b]) if (!parent.has(u)) parent.set(u, u);
+    parent.set(find(j.a), find(j.b));
+  }
+  const ids = new Map<number, number>();
+  for (const u of [...groups.keys(), ...parent.keys()]) {
+    if (!parent.has(u)) {
+      setGroup(u, 0);
+      continue;
+    }
+    const root = find(u);
+    if (!ids.has(root)) ids.set(root, groupOf(root) || groupOf(u) || newGroup());
+    setGroup(u, ids.get(root)!);
+  }
 }
 
 // ---------- the engine ----------
@@ -656,6 +896,8 @@ export interface Saved {
   lamp?: { on: boolean; power: number };
   /** Designs saved from the Part Studio (the cabinet's “My parts”). */
   myParts?: PartDesign[];
+  /** Joints, by index into `parts` (−1 = the bench). */
+  joints?: { a: number; b: number; kind: JointKind; la: V3; axa: V3; motor: JointRec['motor'] }[];
 }
 
 export function saveState(): Saved {
@@ -674,6 +916,10 @@ export function saveState(): Saved {
     snap: s.snap || undefined,
     lamp: s.lamp.on && s.lamp.power === 1 ? undefined : s.lamp,
     myParts: s.myParts.length ? s.myParts : undefined,
+    joints: s.joints.length
+      ? s.joints.map((j) => ({ a: j.a ? s.parts.findIndex((p) => p.uid === j.a) : -1, b: s.parts.findIndex((p) => p.uid === j.b), kind: j.kind, la: j.la, axa: j.axa, motor: j.motor }))
+          .filter((j) => j.b >= 0 && (j.a >= 0 || j.a === -1))
+      : undefined,
   };
 }
 
@@ -689,13 +935,17 @@ export async function restore(d: Saved) {
   }
   view.setKitSpan(kitSpan());
   const fitted: { spec: PartSpec }[] = [];
-  for (const p of d.parts ?? []) {
+  /** Saved index → uid, for putting joints back. */
+  const uidAt = new Map<number, number>();
+  for (const [i, p] of (d.parts ?? []).entries()) {
     if (specProblem(p.spec)) continue;
     if (p.spec.design) {
       // A Part Studio part is rebuilt from its design; one that no longer builds is left out.
-      await spawn(nextUid++, p.spec, p.pose).catch((e) => set({ note: e instanceof Error ? e.message : String(e) }));
+      const uid = nextUid++;
+      if (await spawn(uid, p.spec, p.pose).catch((e) => set({ note: e instanceof Error ? e.message : String(e) }))) uidAt.set(i, uid);
       continue;
     }
+    if (!p.fitted && p.spec.kit == null) uidAt.set(i, nextUid);
     if (p.fitted && p.spec.kit != null) {
       fitted.push(p);
       continue;
@@ -719,6 +969,26 @@ export async function restore(d: Saved) {
     set((s) => ({ parts: [...s.parts, { uid, kid: id, spec: p.spec, mass, fitted: true }] }));
     placeFitted(uid, slot, id);
   }
+  // Joints: put each pair back exactly as saved, then join them as they lie.
+  for (const j of d.joints ?? []) {
+    const b = uidAt.get(j.b), a = j.a === -1 ? 0 : uidAt.get(j.a);
+    const rb = b != null ? partOf(b) : null, ra = a ? partOf(a) : null;
+    if (!rb || a == null || (a && !ra)) continue;
+    kernel.setState(rb.kid, d.parts[j.b].pose);
+    if (ra) kernel.setState(ra.kid, d.parts[j.a].pose);
+    let p = vec(j.la), axis = vec(j.axa);
+    if (ra) {
+      const pa = d.parts[j.a].pose, q = new THREE.Quaternion(...pa.q);
+      p = p.applyQuaternion(q).add(vec(pa.p));
+      axis = axis.applyQuaternion(q);
+    }
+    const id = (await kernel.call('fo_joint_add', j.kind, ra?.kid ?? 0, rb.kid, p.x, p.y, p.z, axis.x, axis.y, axis.z)) as number;
+    if (!id) continue;
+    const motor = j.motor ?? { on: false, speed: 0, max: 0 };
+    set((s) => ({ joints: [...s.joints, { id, kind: j.kind, a, b: rb.uid, la: j.la, axa: j.axa, motor }] }));
+    if (motor.on) setMotor(id, motor);
+  }
+  regroup();
   const e = d.engine;
   if (e) {
     setControl(CONTROL.throttle, e.throttle);

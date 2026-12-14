@@ -10,7 +10,9 @@ import {
 } from '../store';
 import { Studio } from '../studio/Studio';
 import { deleteDesign, openStudio, useStudio } from '../studio/state';
-import { designSpec } from '../store';
+import {
+  cancelJoint, designSpec, editJoint, groundSelected, jointable, jointPick, JOINT_NAMES, makeJoint, removeJoint, setMotor, type JointKind, type JointRec,
+} from '../store';
 import { Designer } from './Designer';
 import { EnginePanel, engineSummary, useTick } from './EnginePanel';
 import { PartIcon } from './PartIcon';
@@ -31,7 +33,7 @@ export function App({ boot }: { boot: Saved | null }) {
     k.ready().then(async (bench) => {
       if (!alive || !host.current) return;
       try {
-        v = new Bench3D(host.current, k, bench, { select, snap: snapHint, fit: (uid) => void fitPart(uid), turnable }, boot?.cam);
+        v = new Bench3D(host.current, k, bench, { select, snap: snapHint, fit: (uid) => void fitPart(uid), turnable, jointPick, jointable }, boot?.cam);
       } catch (e) {
         // No WebGL (hardware acceleration off, a locked-down browser): say so plainly rather than stop.
         // The kernel is fine, so prove it with one real computation: the mass of the demo flywheel blank.
@@ -49,6 +51,7 @@ export function App({ boot }: { boot: Saved | null }) {
       (window as unknown as { __oe: unknown }).__oe = {
         kernel: k, view: v, store: useStore,
         engine: { fitPart, engineState, engineInfo, setControl, setDesign, socketPose, kitPose, CONTROL },
+        joints: { jointPick, makeJoint, editJoint, setMotor, removeJoint, groundSelected },
       };
       v.setEngine(await loadEngineInfo(k));
       v.setKitSpan(kitSpan());
@@ -90,6 +93,8 @@ export function App({ boot }: { boot: Saved | null }) {
         return;
       }
       if (!mod && (e.key === 'm' || e.key === 'M')) return setTool(useStore.getState().tool === 'measure' ? 'hand' : 'measure');
+      if (!mod && (e.key === 'j' || e.key === 'J')) return setTool(useStore.getState().tool === 'joint' ? 'hand' : 'joint');
+      if (e.key === 'Enter' && useStore.getState().jointDraft) return void makeJoint();
       if (!mod && (e.key === 'n' || e.key === 'N')) return setSnap(!useStore.getState().snap);
       if (!mod && (e.key === 'r' || e.key === 'R')) return turnSelected(e.shiftKey ? -15 : 15);
       if (!mod && (e.key === 't' || e.key === 'T')) return tipSelected();
@@ -109,7 +114,8 @@ export function App({ boot }: { boot: Saved | null }) {
         const st = useStore.getState();
         setRun(!st.paused);
       } else if (e.key === 'Escape') {
-        if (useStore.getState().tool === 'measure') setTool('hand');
+        if (useStore.getState().jointDraft || useStore.getState().jointPicks.length) return cancelJoint();
+        if (useStore.getState().tool !== 'hand') setTool('hand');
         select(null);
         useStore.setState({ help: false });
       } else if (e.key === 'g' || e.key === 'G') setGrid(!useStore.getState().grid);
@@ -170,6 +176,7 @@ export function App({ boot }: { boot: Saved | null }) {
           {s.ready && <Hud />}
           {s.ready && <ViewPad />}
           {s.ready && <ToolPad />}
+          {s.ready && s.tool === 'joint' && <JointPanel />}
           {s.booted && <Tutorial />}
           {s.note && <Note text={s.note} />}
           <div className="sheet-tabs">
@@ -466,6 +473,7 @@ function Inspector({ uid }: { uid: number }) {
           <button onClick={() => void openStudio(rec.spec.design)}>Edit in Part Studio</button>
         </div>
       )}
+      <PartJoints uid={rec.uid} />
       <div className="row">
         <button onClick={focusSelected} title="F">Focus</button>
         <button onClick={() => void duplicateSelected()} title="Ctrl+D">Duplicate</button>
@@ -492,7 +500,9 @@ function Hud() {
         <span className="hide-sm">Kernel <b>{(snap.stepsPerSec / 1000).toFixed(1)}k steps/s</b></span>
       </div>
       {fallen > 0 && <button className="primary" onClick={putBackFallen}>Put {fallen} fallen part{fallen > 1 ? 's' : ''} back on the bench</button>}
-      <p className="hint">{s.tool === 'measure'
+      <p className="hint">{s.tool === 'joint'
+        ? 'Joint: click a face or a round surface on the part that stays (or the bench), then one on the part that moves · Esc to cancel'
+        : s.tool === 'measure'
         ? 'Tape: click two points on the bench or a part to measure between them · a third click starts again · Esc to put the tape away'
         : 'Drag a part to pick it up · drag the blue ring to turn it · drag empty space to orbit · right-drag or Shift-drag to pan · scroll to zoom'}</p>
     </div>
@@ -508,6 +518,7 @@ function ToolPad() {
       <div className="seg vert" role="group" aria-label="Tool">
         <button className={s.tool === 'hand' ? 'on' : ''} aria-pressed={s.tool === 'hand'} onClick={() => setTool('hand')} title="Hand: pick parts up and turn them">Hand</button>
         <button className={s.tool === 'measure' ? 'on' : ''} aria-pressed={s.tool === 'measure'} onClick={() => setTool(s.tool === 'measure' ? 'hand' : 'measure')} title="Tape measure (M)">Tape</button>
+        <button className={s.tool === 'joint' ? 'on' : ''} aria-pressed={s.tool === 'joint'} onClick={() => setTool(s.tool === 'joint' ? 'hand' : 'joint')} title="Joint: join two parts, or a part to the bench (J)">Joint</button>
       </div>
       <button className={s.snap ? 'on' : ''} aria-pressed={s.snap} onClick={() => setSnap(!s.snap)} title="Snap to the grid and to 15° (N)">Snap</button>
       <button className={lamp ? 'on' : ''} aria-expanded={lamp} onClick={() => setLampOpen(!lamp)} title="Bench lamp">Lamp</button>
@@ -566,6 +577,9 @@ function Help() {
     ['Ctrl+D', 'Duplicate the selected piece of stock'],
     ['M', 'Tape measure: click two points to measure between them'],
     ['N', 'Snap to the grid and to 15° when placing, turning and measuring'],
+    ['J', 'Joint tool: click a face or round surface on two parts (or a part and the bench) to join them rigidly, on a hinge or on a slider'],
+    ['Enter / Esc', 'Make the joint being set up / cancel it'],
+    ['Part Studio (top bar)', 'Design any part: sketch, extrude, revolve, cut, pattern and mirror it, then place it on the bench'],
   ];
   return (
     <div className="modal" role="dialog" aria-modal="true" aria-labelledby="help-title" onClick={() => useStore.setState({ help: false })}>
@@ -578,11 +592,123 @@ function Help() {
           <tbody>{rows.map(([k, v]) => <tr key={k}><th>{k}</th><td>{v}</td></tr>)}</tbody>
         </table>
         <p className="muted small">
-          This is Sprint 3 of the roadmap: design an engine (one or two cylinders, any bore, stroke, rod, compression and cam timing), build it and run it. The physics kernel (Rust, compiled to WebAssembly, {useStore.getState().wasmKiB} KiB) simulates
+          This is Sprint 4 of the roadmap: design any part in the Part Studio, put parts together with joints and motors, and run them; or design an engine
+          (one or two cylinders, any bore, stroke, rod, compression and cam timing), build it and run it. The physics kernel (Rust, compiled to WebAssembly, {useStore.getState().wasmKiB} KiB) simulates
           every part's mass and inertia, contact and friction, the joints that hold the engine together, and the gas in the cylinder: valve flow, the carburettor,
           the flame, heat loss to the walls and the exhaust, at up to 10,000 steps per second.
         </p>
       </div>
+    </div>
+  );
+}
+
+/** Setting up a joint: the two origins picked, then its type, flip, offset and angle. */
+function JointPanel() {
+  const s = useStore();
+  const d = s.jointDraft;
+  const name = (uid: number | null) => (uid == null ? 'the bench' : s.parts.find((p) => p.uid === uid)?.spec.name ?? 'part');
+  if (!d) {
+    return (
+      <div className="joint-panel" role="group" aria-label="Joint">
+        <b>Joint</b>
+        <span className="muted small">
+          {s.jointPicks.length
+            ? `Origin 1 on ${name(s.jointPicks[0].uid)}. Now click a face or round surface on the part that moves.`
+            : 'Click a face or round surface on the part that stays put, or a spot on the bench.'}
+        </span>
+        {s.jointPicks.length > 0 && <button className="ghost" onClick={cancelJoint}>Start again</button>}
+      </div>
+    );
+  }
+  const kinds: [JointKind, string, string][] = [
+    [0, 'Rigid', 'Locked together'],
+    [1, 'Revolute', 'Turns about the axis'],
+    [2, 'Slider', 'Slides along the axis'],
+  ];
+  return (
+    <div className="joint-panel" role="group" aria-label="Joint">
+      <b>{name(d.b.uid)} → {name(d.a.uid)}</b>
+      <div className="seg" role="group" aria-label="Joint type">
+        {kinds.map(([k, l, t]) => (
+          <button key={k} className={d.kind === k ? 'on' : ''} aria-pressed={d.kind === k} title={t} onClick={() => editJoint({ kind: k })}>{l}</button>
+        ))}
+      </div>
+      <div className="joint-fields">
+        <label className="tick"><input type="checkbox" checked={d.flip} onChange={(e) => editJoint({ flip: e.target.checked })} /> Flip</label>
+        <label>
+          <span>Offset</span>
+          <input type="number" step={1} value={+(d.offset * 1000).toFixed(2)} onChange={(e) => Number.isFinite(+e.target.value) && editJoint({ offset: +e.target.value / 1000 })} aria-label="Offset along the axis, mm" />
+          <span className="muted">mm</span>
+        </label>
+        <label>
+          <span>Angle</span>
+          <input type="number" step={15} value={d.angle} onChange={(e) => Number.isFinite(+e.target.value) && editJoint({ angle: +e.target.value })} aria-label="Angle about the axis, degrees" />
+          <span className="muted">°</span>
+        </label>
+      </div>
+      <div className="row">
+        <button onClick={cancelJoint}>Cancel</button>
+        <button className="primary" onClick={() => void makeJoint()} title="Enter">Make joint</button>
+      </div>
+    </div>
+  );
+}
+
+/** The joints on a part, with live readings and a motor for each. */
+function PartJoints({ uid }: { uid: number }) {
+  const s = useStore();
+  useTick(150);
+  const mine = s.joints.filter((j) => j.a === uid || j.b === uid);
+  const other = (j: JointRec) => {
+    const o = j.a === uid ? j.b : j.a;
+    return o === 0 ? 'the bench' : s.parts.find((p) => p.uid === o)?.spec.name ?? 'a part';
+  };
+  return (
+    <>
+      <div className="panel-head sub">
+        <h3>Joints</h3>
+        <span className="row tight">
+          <button onClick={() => setTool('joint')} disabled={!jointable(uid)}>Add</button>
+          <button onClick={() => void groundSelected()} disabled={!jointable(uid)} title="Fix it to the bench where it is">Ground</button>
+        </span>
+      </div>
+      {!mine.length && <p className="muted small">{jointable(uid) ? 'None. Use the Joint tool (J) to join it to another part or to the bench.' : 'Engine kit parts fit to the engine stand instead.'}</p>}
+      {mine.map((j) => <JointRow key={j.id} j={j} other={other(j)} />)}
+    </>
+  );
+}
+
+function JointRow({ j, other }: { j: JointRec; other: string }) {
+  const live = kernelRef()?.snap.joints.get(j.id);
+  const m = j.motor;
+  const revolve = j.kind === 1, slide = j.kind === 2;
+  return (
+    <div className="joint-row">
+      <div className="panel-head">
+        <b>{JOINT_NAMES[j.kind]} to {other}</b>
+        <button className="ghost danger" onClick={() => void removeJoint(j.id)} aria-label="Remove joint">Remove</button>
+      </div>
+      {live && (revolve || slide) && (
+        <dl className="facts">
+          <div><dt>{revolve ? 'Angle' : 'Travel'}</dt><dd>{revolve ? `${((live.value * 180) / Math.PI).toFixed(0)}°` : `${(live.value * 1000).toFixed(1)} mm`}</dd></div>
+          <div><dt>{revolve ? 'Speed' : 'Speed'}</dt><dd>{revolve ? `${((live.rate * 30) / Math.PI).toFixed(0)} rpm` : `${(live.rate * 1000).toFixed(0)} mm/s`}</dd></div>
+          {m.on && <div><dt>Motor {revolve ? 'torque' : 'force'}</dt><dd>{live.drive.toFixed(2)} {revolve ? 'N·m' : 'N'}</dd></div>}
+          {m.on && <div><dt>Motor power</dt><dd>{(live.drive * live.rate).toFixed(1)} W</dd></div>}
+        </dl>
+      )}
+      {(revolve || slide) && (
+        <div className="joint-motor">
+          <label className="tick"><input type="checkbox" checked={m.on} onChange={(e) => setMotor(j.id, { ...m, on: e.target.checked })} /> Motor</label>
+          <label>
+            <input type="number" step={revolve ? 50 : 10} value={m.speed} onChange={(e) => Number.isFinite(+e.target.value) && setMotor(j.id, { ...m, speed: +e.target.value })} aria-label={revolve ? 'Motor speed, rpm' : 'Motor speed, mm/s'} />
+            <span className="muted">{revolve ? 'rpm' : 'mm/s'}</span>
+          </label>
+          <label>
+            <input type="number" step={revolve ? 1 : 10} min={0} value={m.max} onChange={(e) => Number.isFinite(+e.target.value) && setMotor(j.id, { ...m, max: Math.max(0, +e.target.value) })} aria-label={revolve ? 'Largest torque, N·m' : 'Largest force, N'} />
+            <span className="muted">{revolve ? 'N·m' : 'N'} max</span>
+          </label>
+        </div>
+      )}
     </div>
   );
 }

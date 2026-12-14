@@ -37,6 +37,7 @@ button:hover:not(:disabled) { background: var(--hover); }
 button:disabled { opacity: 0.45; cursor: default; }
 button:focus-visible, select:focus-visible, input:focus-visible, canvas:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 button.on { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+button.on:hover:not(:disabled) { background: var(--ink); opacity: 0.88; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
 button.primary:hover:not(:disabled) { background: #a92c17; }
 button.ghost { background: transparent; border-color: transparent; color: var(--muted); }
@@ -400,3 +401,19 @@ input.search {
   .ps-props { grid-row: 3; border-left: 0; border-top: 1px solid var(--line); }
   .ps-name { width: 150px; }
 }
+
+/* Joints */
+.joint-panel {
+  position: absolute; left: 50%; bottom: 70px; transform: translateX(-50%); z-index: 3; display: grid; gap: 8px; justify-items: center;
+  padding: 10px 14px; border-radius: 12px; background: var(--overlay); border: 1px solid var(--line); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+  max-width: min(560px, calc(100% - 24px)); text-align: center;
+}
+.joint-panel .row { margin: 0; width: 100%; }
+.joint-fields { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: center; }
+.joint-fields label, .joint-motor label { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
+.joint-fields input[type='number'], .joint-motor input[type='number'] { width: 84px; }
+.joint-row { border-top: 1px solid var(--line); padding: 8px 0; display: grid; gap: 6px; }
+.joint-row .facts { grid-template-columns: 1fr 1fr; }
+.joint-motor { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+.row.tight { margin: 0; gap: 4px; }
+.row.tight button { flex: none; min-height: 34px; }

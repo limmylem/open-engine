@@ -1,6 +1,7 @@
 // End-to-end smoke test: the built app loads, the kernel starts, the engine kit comes to
 // rest on the bench, a dropped part lands, the hand tool moves a part, the engine builds
-// and starts, the phone layout fits, and nothing logs errors.
+// and starts, a Part Studio flywheel runs on a motorised joint, the phone layout fits,
+// and nothing logs errors.
 //   npm run build && npm run preview &   then   npm run test:e2e
 import { createRequire } from 'node:module';
 // Resolves a project-local playwright, or a globally installed one.
@@ -142,6 +143,34 @@ await page.keyboard.press('Escape');
 await page.screenshot({ path: `${SHOTS}/bench.png` });
 const speed = await page.evaluate(() => window.__oe.kernel.snap.speed);
 console.log(`sim speed ${speed.toFixed(2)}x, kernel ${(await page.evaluate(() => window.__oe.kernel.snap.stepsPerSec / 1000)).toFixed(1)}k steps/s`);
+
+// Part Studio: build the flywheel template, place it, and run it on a motorised revolute
+// joint to the bench. Its mass comes from the solid; the motor must bring it to speed.
+await page.getByRole('button', { name: 'Part Studio' }).click();
+await page.waitForFunction(() => window.__studio?.state.getState().design, null, { timeout: 30000 });
+await page.selectOption('#ps-start', 'flywheel');
+await page.waitForFunction(() => window.__studio.state.getState().mass, null, { timeout: 30000 });
+// MeshMass is [volume, mass, ...].
+const designed = await page.evaluate(() => window.__studio.state.getState().mass[1]);
+await page.getByRole('button', { name: 'Place on bench' }).click();
+await page.waitForFunction(() => !window.__studio.state.getState().open && window.__oe.store.getState().parts.some((p) => p.spec.design), null, { timeout: 15000 });
+await page.waitForTimeout(2000);
+const spun = await page.evaluate(async () => {
+  const { store, kernel, joints: J } = window.__oe;
+  const r = store.getState().parts.find((p) => p.spec.design);
+  const b = kernel.snap.bodies.get(r.kid);
+  J.jointPick({ p: { x: b.p[0], y: 0.9, z: b.p[2] }, axis: { x: 0, y: 1, z: 0 }, kind: 'bench' }, null);
+  J.jointPick({ p: { x: b.p[0], y: b.p[1] - 0.02, z: b.p[2] }, axis: { x: 0, y: -1, z: 0 }, kind: 'face' }, r.uid);
+  J.editJoint({ kind: 1, offset: 0.003 });
+  const id = await J.makeJoint();
+  J.setMotor(id, { on: true, speed: 300, max: 5 });
+  await new Promise((ok) => setTimeout(ok, 3000));
+  const j = kernel.snap.joints.get(id);
+  return { id, rpm: j ? (j.rate * 30) / Math.PI : 0 };
+});
+console.log(`Part Studio flywheel: ${designed.toFixed(3)} kg, on a revolute joint with a motor: ${spun.rpm.toFixed(0)} rpm`);
+if (Math.abs(designed - 6.662) > 0.01) fail('the flywheel template does not weigh 6.662 kg');
+if (!spun.id || Math.abs(spun.rpm - 300) > 3) fail('the motorised joint did not bring the flywheel to 300 rpm');
 
 // Phone layout.
 const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });

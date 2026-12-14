@@ -8,6 +8,7 @@ import { fmtLen, type PartSpec, type Units } from '../parts/catalog';
 import { CadCamera, type CamState } from './camera';
 import { CUTAWAY_KINDS, cutZ, standMark } from './engine';
 import { disposeObject, materialsOf, partMesh } from './parts';
+import { originAt, originMarker, type JointOrigin } from './snaps';
 import { buildGrid, buildWorkshop, type Workshop } from './workshop';
 
 /** Where a held part would go if let go now. */
@@ -24,10 +25,15 @@ export interface ViewCallbacks {
   fit?(uid: number): void;
   /** A loose part the hand can turn with the ring (not fitted to the engine). */
   turnable?(uid: number): boolean;
+  /** With the joint tool: a joint origin was clicked on a part (uid) or on the bench (null). */
+  jointPick?(o: JointOrigin, uid: number | null): void;
+  /** A part the joint tool can join (loose, not an engine kit part). */
+  jointable?(uid: number): boolean;
 }
 
-/** What a left-drag on the bench does: the hand picks parts up; the tape measures. */
-export type Tool = 'hand' | 'measure';
+/** What a left-drag on the bench does: the hand picks parts up; the tape measures; the joint
+ *  tool picks joint origins. */
+export type Tool = 'hand' | 'measure' | 'joint';
 
 /** Snap steps: a grid square (10 mm or 1/4 in) and 15°. */
 const snapStep = (u: Units) => (u === 'mm' ? 0.01 : 0.0254 / 4);
@@ -122,6 +128,11 @@ export class Bench3D {
   private ring: THREE.Mesh;
   private turning: { view: PartView; p: THREE.Vector3; q: THREE.Quaternion; from: number; y: number } | null = null;
   private squaring: { kid: number; until: number; first: boolean } | null = null;
+  /** Joint tool: the origin under the mouse, the origins already picked, and a part held where a joint will put it. */
+  private jointHover: THREE.Object3D | null = null;
+  private jointMarks: THREE.Object3D[] = [];
+  private jointDown = false;
+  private held: { kid: number; p: [number, number, number]; q: [number, number, number, number] } | null = null;
 
   constructor(host: HTMLElement, kernel: KernelClient, bench: Bench, cb: ViewCallbacks, cam?: CamState) {
     this.host = host;
@@ -287,7 +298,68 @@ export class Bench3D {
   setTool(t: Tool) {
     this.tool = t;
     if (t !== 'measure') this.clearTape();
-    this.renderer.domElement.style.cursor = t === 'measure' ? 'crosshair' : 'default';
+    this.renderer.domElement.style.cursor = t === 'measure' || t === 'joint' ? 'crosshair' : 'default';
+    if (t !== 'joint') this.showJointHover(null);
+  }
+
+  // ---------- joints ----------
+
+  /** The joint origin under the pointer: on a joinable part, or on the bench top. */
+  private originUnder(e: { clientX: number; clientY: number }): { o: JointOrigin; uid: number | null } | null {
+    this.ray.setFromCamera(this.ndc(e), this.camera);
+    const hits = this.ray.intersectObjects([...this.views.values()].map((v) => v.mesh), true);
+    for (const h of hits) {
+      let o: THREE.Object3D | null = h.object;
+      while (o && o.userData.uid == null) o = o.parent;
+      const v = o ? this.views.get(o.userData.uid as number) : undefined;
+      if (!v) continue;
+      if (v.fixed || !(this.cb.jointable?.(v.uid) ?? true) || !(h.object instanceof THREE.Mesh) || h.faceIndex == null) return null;
+      const origin = originAt(h.object, h.faceIndex, h.point);
+      return origin ? { o: origin, uid: v.uid } : null;
+    }
+    const top = new THREE.Plane(new THREE.Vector3(0, 1, 0), -this.bench.topY);
+    const p = this.ray.ray.intersectPlane(top, new THREE.Vector3());
+    if (!p || Math.abs(p.x) > this.bench.length / 2 || Math.abs(p.z) > this.bench.depth / 2) return null;
+    if (this.snapOn) {
+      const g = snapStep(this.units);
+      p.x = Math.round(p.x / g) * g;
+      p.z = Math.round(p.z / g) * g;
+    }
+    return { o: { p, axis: new THREE.Vector3(0, 1, 0), kind: 'bench' }, uid: null };
+  }
+
+  private showJointHover(o: JointOrigin | null) {
+    if (this.jointHover) {
+      this.scene.remove(this.jointHover);
+      disposeObject(this.jointHover);
+      this.jointHover = null;
+    }
+    if (o) {
+      this.jointHover = originMarker(o, 0x8a94a3);
+      this.scene.add(this.jointHover);
+    }
+  }
+
+  /** Show the picked joint origins (blue for the part that stays, orange for the one that moves). */
+  setJointMarks(list: JointOrigin[]) {
+    for (const m of this.jointMarks) {
+      this.scene.remove(m);
+      disposeObject(m);
+    }
+    this.jointMarks = list.map((o, i) => originMarker(o, i === 0 ? 0x2f72c4 : 0xe07a1f));
+    this.jointMarks.forEach((m) => this.scene.add(m));
+  }
+
+  /** Hold a body at a pose (a joint being previewed), or let it go. */
+  hold(kid: number | null, pose?: { p: [number, number, number]; q: [number, number, number, number] }) {
+    this.held = kid != null && pose ? { kid, p: pose.p, q: pose.q } : null;
+    if (this.held) this.kernel.setState(this.held.kid, { p: this.held.p, q: this.held.q });
+  }
+
+  /** A world point and axis as seen in a part's body frame now. */
+  bodyFrame(kid: number): { p: THREE.Vector3; q: THREE.Quaternion } | null {
+    const s = this.kernel.snap.bodies.get(kid);
+    return s ? { p: new THREE.Vector3(...s.p), q: new THREE.Quaternion(...s.q) } : null;
   }
 
   setSnap(on: boolean) {
@@ -590,6 +662,7 @@ export class Bench3D {
       v.mesh.position.set(s.p[0], s.p[1], s.p[2]);
       v.mesh.quaternion.set(s.q[0], s.q[1], s.q[2], s.q[3]);
     }
+    if (this.held) this.kernel.setState(this.held.kid, { p: this.held.p, q: this.held.q });
     this.cad.update(dt);
     this.animateEngine();
     this.updateGrabVisual();
@@ -671,10 +744,11 @@ export class Bench3D {
       this.mode = e.button === 2 && !e.shiftKey ? 'orbit' : 'pan';
       return;
     }
-    if (this.tool === 'measure') {
-      // A click puts down an end of the tape; a drag still turns the view.
+    if (this.tool === 'measure' || this.tool === 'joint') {
+      // A click puts down an end of the tape (or picks a joint origin); a drag still turns the view.
       this.mode = 'orbit';
-      this.measureDown = true;
+      if (this.tool === 'measure') this.measureDown = true;
+      else this.jointDown = true;
       return;
     }
     if (this.ring.visible && this.selected) {
@@ -721,6 +795,8 @@ export class Bench3D {
     if (!prev) {
       if (this.tool === 'measure') {
         if (this.tape.a && (!this.tape.b || this.tape.live)) this.tapePoint(e, true);
+      } else if (this.tool === 'joint') {
+        this.showJointHover(this.originUnder(e)?.o ?? null);
       } else if (e.pointerType === 'mouse') this.hover(e);
       return;
     }
@@ -777,6 +853,11 @@ export class Bench3D {
       this.tapePoint(e, false);
     }
     this.measureDown = false;
+    if (this.jointDown && !this.downAt.moved && e.button === 0) {
+      const r = this.originUnder(e);
+      if (r) this.cb.jointPick?.(r.o, r.uid);
+    }
+    this.jointDown = false;
     if (this.mode === 'turn') {
       this.turning = null;
       this.renderer.domElement.style.cursor = 'default';
