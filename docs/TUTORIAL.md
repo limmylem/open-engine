@@ -134,6 +134,32 @@ On a twin the Engine panel shows each cylinder's readings side by side, and draw
 
 A wide, short engine needs more spark advance than the single: its flame has further to go. Try 28° on an 80 × 40 mm single and watch its peak pressure move back towards 15° after top dead centre.
 
+## Design a part and run it
+
+Every part so far came from the kit. In the **Part Studio** you make your own, then join it to the bench or to other parts and drive it. Here you make a small flywheel and spin it on a motor.
+
+1. **Open the Part Studio** from the top bar. Set the material (beside the name) to **Grey cast iron**.
+2. **Sketch the disc.**
+   - Press **+ Extrude**. The first sketch starts on the top plane.
+   - Pick the circle tool (C), then drag a circle from the centre. In the panel on the right, set its **Diameter** to 200 mm.
+   - Draw a second circle at the centre and give it a diameter of 25 mm. Tick **Hole**: this is the bore.
+   - Press **Finish sketch**, then set **Distance** to 30 mm. You have a 200 × 30 mm disc with a hole through it.
+3. **Cut a lightening hole.**
+   - Press **+ Extrude** again, choose **Top**, and draw a Ø40 mm circle centred 70 mm from the middle (Centre x = 70).
+   - Finish the sketch, set **Distance** to 30 mm and **Operation** to **Cut**.
+4. **Pattern it.** Press **+ Pattern**. It copies the cut 6 times round the Y axis. The disc now weighs **5.050 kg**. The hand calculation for that much cast iron gives 5.051 kg: the Part Studio measures the real solid, down to the slightly faceted holes.
+5. **Place on bench.** It drops onto the wood like any other part, and is kept under **My parts** in the cabinet.
+6. **Join it to the bench.**
+   - Press **J** for the Joint tool.
+   - Click a clear spot on the bench (the part that stays), then the top face of the disc (the part that moves).
+   - The disc jumps across, turned over so the face you clicked meets the bench. Choose **Revolute**, then press **Make joint**.
+7. **Drive it.**
+   - In the inspector, under **Joints**, tick **Motor**: 300 rpm, up to 5 N·m.
+   - The disc lies on the wood, so the motor has to fight the friction. The inspector shows it pushing about **1.2 N·m** to hold 300 rpm, all of it lost as heat in the rubbing face.
+   - Remove the joint and make it again with an **Offset** of 2 mm, so the disc turns clear of the bench. The torque drops to zero: once it is up to speed, nothing slows it.
+
+Joints work between any two parts you make: a shaft through a bearing block, a crank on a hinge, a slide in a guide. Press **Ground** to fix a part where it lies. Parts joined to each other stop colliding with each other, so a shaft can sit in its bore.
+
 ## What the numbers mean
 
 | Reading | Meaning |
@@ -161,4 +187,6 @@ The thermodynamics and the mechanics are checked against textbook answers in the
 - Every twin fires at the angles its crank dictates, to within a degree.
 - The governor settles where its droop predicts, to within 15 rpm.
 
-[ADR 0003](adr/0003-joints-and-the-engine.md) describes the models and the shortcuts they take, and [ADR 0004](adr/0004-designs-twins-and-the-governor.md) how designs, twins and the governor work.
+- A part you design in the Part Studio weighs what its solid weighs: a mesh bracket swinging on a hinge keeps the period its inertia predicts, to 0.000 %.
+
+[ADR 0003](adr/0003-joints-and-the-engine.md) describes the models and the shortcuts they take, [ADR 0004](adr/0004-designs-twins-and-the-governor.md) how designs, twins and the governor work, and [ADR 0005](adr/0005-part-studio-mesh-bodies-and-joints.md) how the Part Studio, designed parts and joints work.

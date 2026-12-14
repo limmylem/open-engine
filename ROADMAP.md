@@ -895,6 +895,17 @@ A browser page showing a cube whose rotation is computed by the WASM kernel in a
 
 **Goal:** if the cabinet doesn't have it, the player can make it. This is what makes truly new engines possible.
 
+> **Started early, in Sprint 4** (see §42), because designing any part is the heart of the game.
+>
+> **Built so far:**
+> - sketches on planes and faces (rectangles, circles, polygons, slots, outlines, holes);
+> - extrude (with twist), revolve, circular and linear patterns, mirrors, and union/subtract/intersect;
+> - a parametric timeline;
+> - mass properties from the real solid;
+> - Fusion-style joints between any two parts.
+>
+> **Still to come:** splines, arcs, sketch constraints, sweep, loft, shell, fillets, chamfers, threads, variables, physical roles, and import and export.
+
 ### Sketching
 - [ ] 2D sketches on planes or part faces: lines, arcs, circles, splines, conics.
 - [ ] Geometric constraints (coincident, tangent, horizontal, vertical, equal, symmetric, parallel, perpendicular) and dimensions, solved by a 2D constraint solver.
@@ -1381,7 +1392,7 @@ These need an answer from the project owner; each has a recommended default.
 | Name | "Open Engine" (the repository name); "Firing Order" was the first placeholder | Confirm before Stage G |
 | Bench wood | Maple / oak / beech | Maple butcher block |
 
-## 42. Immediate next steps (Sprints 1–3)
+## 42. Immediate next steps (Sprints 1–5)
 
 When building starts, the first sprint covers Phase 0 and the start of Phase 1:
 
@@ -1446,11 +1457,65 @@ The plan was to make the kit parametric, add a second cylinder, add a governor, 
   - Phase 1's screenshot baselines, lamp controls and measuring tape;
   - Phase 2's snap-to-grid, rotate gizmo, duplicate and part search.
 
-**Sprint 4 (next):**
-- Feel the shaking: mount the engine on the bench through rubber mounts instead of a weld, so an unbalanced engine shakes and an inline 180° twin rocks; add balance weights to the crank's design.
-- More cylinders: open the layouts to three and four (inline 3 and 4, V4, flat 4), with firing orders from the crank.
-- Start Phase 8: intake and exhaust pipes of a chosen length, so cam timing and pipe tuning start to pay at speed.
-- The deferred editor work, first, before anything else is added to the editor.
+### Sprint 4 status (2026-12-14): done, re-scoped to "design any part"
+
+The plan was rubber mounts, three- and four-cylinder layouts, intake and exhaust pipes, and the editor work deferred twice. Partway through, the direction changed. The game should work like Fusion 360:
+
+- build any part;
+- put parts together;
+- run them on physics real enough to develop theoretical engines that could outperform today's.
+
+The editor work was finished first. Then the sprint went into Phase 13 (pulled forward from Stage F) and Phase 3's joints, opened to any part.
+
+- **Editor tools (Phases 1–2), done at last:**
+  - a tape measure, snapping to the grid and to 15°, a turn ring, and turn-and-tip keys;
+  - duplicating stock, searching the cabinet, and lamp controls;
+  - screenshot baselines of the bench, the engine and a V-twin, checked in CI.
+- **The Part Studio (Phase 13, first slice):**
+  - a parametric timeline of extrudes (with twist), revolves, patterns and mirrors that join, cut or intersect;
+  - sketches of rectangles, circles, polygons, slots and outlines on planes, offsets or part faces;
+  - solids built by manifold-3d, so every part is a closed mesh;
+  - templates: a piston, a flywheel, a finned barrel, a bracket and a twisted rotor;
+  - designs saved under **My parts**.
+- **Bodies from any mesh (kernel):**
+  - mass, centre of mass and inertia tensor by the divergence theorem;
+  - principal axes by Jacobi;
+  - convex-hull collision.
+
+  Scenario 022, an L-shaped mesh bracket on a hinge, matches its predicted period to 0.000 %.
+- **Joints between any parts (Phase 3, opened up):**
+  - pick a face or round surface on each part, Fusion-style;
+  - preview the mate, with flip, offset and angle;
+  - make it rigid, revolute or slider, with motors in rpm or mm/s up to a set torque or force;
+  - ground parts, with live readouts per joint.
+
+  Joined parts stop colliding with each other. Joints are saved with the bench.
+- **The decisions are recorded in `docs/adr/0005`,** with the limits:
+  - concave parts collide as their convex hull;
+  - designed parts don't burn fuel yet;
+  - no fillets, sketch constraints, or import and export.
+- **Deferred to after Sprint 5:**
+  - rubber mounts and balance weights;
+  - three- and four-cylinder kit layouts (the player's own parts may get there first);
+  - intake and exhaust pipes (Phase 8).
+
+**Sprint 5 (next): engines made of your own parts.** The goal is a player-designed single (their own crank, rod, piston, barrel and head, joined in the Part Studio and on the bench) that fires, runs, and is measured on a dyno against real engines.
+
+1. **Chamber recognition (Phase 6, for any parts).**
+   - A barrel's bore, a piston sliding in it on a slider joint, and a head closing it make a chamber.
+   - The kernel finds the bore from the round face the joint is on. It measures the clearance volume from the solids (manifold can subtract the piston and head from the bore's cylinder).
+   - The chamber's volume follows the slider's travel exactly, and the same 0-D gas model as the kit engine runs on it.
+   - Validation: a player-built copy of the bench single must match the kit engine's IMEP and efficiency.
+2. **Physical roles (Phase 13).** Mark a face as a spark plug boss, an intake or exhaust port (with a valve size), a sealing face or a bearing. Roles are inferred where possible; the player can override them.
+3. **Valve timing from the player's own drive.**
+   - A gear coupling between two revolute joints (a ratio, Phase 4) drives a cam.
+   - The cam's lobes are designed in the Part Studio, and the valve events follow from its shape.
+   - Until gears land, a "timing" joint setting gives events in crank degrees.
+4. **A dyno (Phase 16 core).** Clamp a brake to any shaft and sweep speed. Plot torque, power, BSFC and efficiency, and compare against a reference band of real small engines. The point is to see whether an invention beats today's engines.
+5. **Joint limits, friction and damping in the UI;** bearings as parts with real friction (Phase 4).
+6. **Convex decomposition** of concave parts (V-HACD- or CoACD-style), so a crank can swing through a crankcase's opening without being joined to it.
+
+Exit criteria for Sprint 5: an engine drawn entirely in the Part Studio starts and runs, its dyno curve is within the validated band, and changing its bore, cam or compression in the Part Studio changes its power the way the physics says it should.
 
 ---
 

@@ -3,10 +3,52 @@
 A 3D, physics-first engine design sandbox. You start at a flat wooden workbench. A parts cabinet holds the mechanical parts you need to build an engine, including engines nobody has built yet. Nothing is scripted: the physics decides whether your design runs.
 
 - **Plan:** [ROADMAP.md](ROADMAP.md) covers the vision, the physics fidelity contract, 25 build phases, the parts catalog and the validation plan.
-- **Status:** Sprint 3 is built: you can design an engine (a single or a twin, any bore, stroke, rod, compression and cam timing), build it from its parts on the bench, start it, and run it on simulated physics, with or without a governor. Sprint 2 gave the first buildable engine and the tutorial; Sprint 1 gave the bench, the parts cabinet, a CAD camera and a validated rigid-body kernel.
+- **Status:** Sprint 4 is built:
+  - the **Part Studio** lets you design any part from sketches, and the kernel weighs the real solid;
+  - **joints** put parts together, rigid, on a hinge or on a slider, and motors drive them.
+- **Earlier sprints:**
+  - Sprint 3: design an engine (a single or a twin, any bore, stroke, rod, compression and cam timing), build it on the bench and run it, with or without a governor.
+  - Sprint 2: the first buildable engine and the tutorial.
+  - Sprint 1: the bench, the parts cabinet, a CAD camera and a validated rigid-body kernel.
 - **New here?** Follow [the tutorial](docs/TUTORIAL.md), or press **Tutorial** in the game.
 
 ## What works today
+
+### Design any part (Part Studio)
+
+Press **Part Studio** in the top bar. It works like a small Fusion 360: a timeline of features, each built on a sketch.
+
+- **Sketch** on the top, front or side plane, at an offset, or on any flat face of the part. Draw:
+  - rectangles, circles, polygons, slots, or outlines of straight segments;
+  - each shape as a solid or as a hole.
+
+  Shapes snap to each other and to a 1 mm grid, and you can type exact sizes.
+- **Features:**
+  - extrude, one way, both ways or flipped, with an optional twist;
+  - revolve about the sketch's vertical or horizontal axis, by any angle;
+  - circular or linear patterns;
+  - mirrors.
+
+  Each feature joins, cuts or intersects the solid. Edit any feature later, switch it off, or move it up or down the timeline.
+- **The solid is real:** a closed triangle mesh built by [manifold](https://github.com/elalish/manifold).
+  - The kernel takes its volume, mass, centre of mass and inertia tensor straight from the mesh, in any of the nine materials.
+  - For a sketched 80 × 50 × 15 mm steel plate with a Ø22 hole, the mass comes out within 0.04 % of the hand calculation.
+- **Templates** to start from: a piston with its pin bosses, a spoked flywheel, a finned barrel, an angle bracket and a twisted rotor.
+- **Place it on the bench.**
+  - It becomes a body like any other: it falls, slides and collides, with its principal axes found by the kernel.
+  - Parts you design are kept in **My parts** in the cabinet, saved with the bench, and can be edited again.
+
+### Put parts together (joints)
+
+- **Pick two faces.** With the **Joint** tool (J), click a face on the part that stays put (or a spot on the bench), then one on the part that moves.
+  - A round face (a shaft, a bore or a boss) snaps to its axis.
+  - A flat face snaps to its centre.
+- **Preview it.** The moving part jumps into place, faces together.
+  - Choose **rigid**, **revolute** (a hinge) or **slider**.
+  - Flip it, set an offset along the axis, or turn it about the axis, then press **Make joint**.
+- **Run it.** Revolute and slider joints take a **motor**: a speed in rpm or mm/s, up to a torque or force you set. The inspector shows each joint's angle or travel, speed, motor torque and power.
+- **Ground** fixes a part to the bench where it lies. Parts joined to each other stop colliding with each other.
+- Joints use the same solver as the engine's crankshaft and piston. They are saved with the bench, motors and all.
 
 ### Design an engine
 
@@ -47,11 +89,18 @@ A 3D, physics-first engine design sandbox. You start at a flat wooden workbench.
 - **Camera.** Orbit, pan, zoom, focus, and top, front, side and iso views. Touch works too.
 - **Inspector.** Live height, speed, spin and kinetic energy, plus friction and restitution, for the selected part.
 - **Editing.** Undo and redo, autosave, sim pause and step, and slow motion down to 1/100×.
+- **Workshop tools:**
+  - a tape measure (M);
+  - snapping to the grid and to 15° (N);
+  - turning a part with a ring or in 15° steps, and tipping it over;
+  - duplicating stock and searching the cabinet;
+  - a lamp you can dim or switch off.
 
 ## Layout
 
 ```
-/app          TypeScript: React UI, Three.js renderer, kernel client (Web Worker)
+/app          TypeScript: React UI, Three.js renderer, kernel client (Web Worker),
+              and the Part Studio (/app/src/studio: sketches, features, manifold-3d solids)
 /kernel       Rust workspace
   /core       units, constants, ambient conditions, clock
   /mech       part shapes, mass properties, the rigid-body world, contacts, joints,
@@ -86,7 +135,8 @@ cd app && npm ci && npm run dev
 | `cargo test --manifest-path kernel/Cargo.toml` | Unit tests: units, mass properties, free fall, resting contact, joints, gas properties, design limits, firing intervals, building the engine kit, starting it, failing to start it cold without the choke, every twin layout running, and the governor holding speed under load |
 | `cargo run --release --manifest-path kernel/Cargo.toml -p fo-validate` | The validation scenarios against analytic answers, plus a performance canary. It writes `validation/report.md` and fails on any miss. |
 | `cd app && npm run build && npm run typecheck` | The app builds and type-checks |
-| `cd app && npm run preview` then `npm run test:e2e` | A browser smoke test: the kit settles on the bench, a dropped ball lands, the hand tool moves a part, the engine builds and starts, a V-twin is designed, built and runs on both cylinders, the phone layout fits, and nothing logs errors |
+| `cd app && npm run preview` then `npm run test:e2e` | A browser smoke test: the kit settles on the bench, a dropped ball lands, the hand tool moves a part, the engine builds and starts, a V-twin is designed, built and runs on both cylinders, a Part Studio flywheel weighs what it should and a motorised joint brings it to 300 rpm, the phone layout fits, and nothing logs errors |
+| `cd app && npm run test:visual` | Screenshots of the bench, the engine and a V-twin against committed baselines (fails if more than 2 % of pixels differ) |
 
 ### Validation results
 
@@ -109,4 +159,5 @@ cd app && npm ci && npm run dev
 | The bench single on its governor, set to 3,600 rpm | 3,653 ± 44 rpm unloaded; 3,425 ± 3 rpm under 10 N·m, where its 8 % droop predicts 3,439 |
 | A 445 cc big single (90 × 70 mm), 37 N·m | IMEP 11.3 bar, indicated efficiency 34 %, volumetric efficiency 85 % |
 | An oversquare 80 × 40 mm single at 10.5 : 1, spark 28° | IMEP 9.8 bar, indicated efficiency 32 %, volumetric efficiency 78 % |
-| Performance canary | about 45,000 substeps/s, 22× real time |
+| An L-shaped bracket built as a triangle mesh, swinging on a hinge | period 0.87895 s against 0.87895 s from its mesh inertia (−0.000 %); its principal axes are found tilted 14.6° |
+| Performance canary, 12 parts settling | 25,000–45,000 substeps/s (12–22× real time) depending on the machine; about 110,000 once they come to rest |
