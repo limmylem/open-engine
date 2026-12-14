@@ -618,14 +618,15 @@ export class Bench3D {
   /** Bench point under the centre of the view, kept on the work surface. */
   /** Where a new part drops: on the bench where you are looking, at the nearest spot clear of
    *  the other parts and the engine stand. */
-  dropPoint(): THREE.Vector3 {
+  dropPoint(room = 0.11): THREE.Vector3 {
     const t = this.cad.goal.target;
-    const hx = this.bench.length / 2 - 0.12, hz = this.bench.depth / 2 - 0.1;
+    const extra = Math.max(0, room - 0.11);
+    const hx = this.bench.length / 2 - 0.12 - extra, hz = this.bench.depth / 2 - 0.1 - extra;
     const inside = (x: number, z: number) => Math.abs(x) <= hx && Math.abs(z) <= hz;
     const taken: [number, number, number][] = [];
     for (const s of this.kernel.snap.bodies.values()) if (s.p[1] < this.bench.topY + 0.4) taken.push([s.p[0], s.p[2], 0.11]);
     if (this.engineInfo) taken.push([this.engineInfo.center[0], this.engineInfo.center[2], 0.2]);
-    const clear = (x: number, z: number) => inside(x, z) && taken.every(([px, pz, r]) => Math.hypot(x - px, z - pz) > r);
+    const clear = (x: number, z: number) => inside(x, z) && taken.every(([px, pz, r]) => Math.hypot(x - px, z - pz) > r + extra);
     const x0 = THREE.MathUtils.clamp(t[0], -hx, hx), z0 = THREE.MathUtils.clamp(t[2], -hz, hz);
     for (let r = 0; r <= 0.9; r += 0.05) {
       const n = r === 0 ? 1 : Math.ceil((2 * Math.PI * r) / 0.05);

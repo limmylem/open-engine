@@ -108,6 +108,12 @@ pub struct Joint {
 
     raw_prev: f64,
     imp: Vector,
+    /// Velocity phase: the free axis's rate at its start, the motor's and friction's
+    /// accumulated impulses, and friction's bound this substep.
+    u0: f64,
+    jm: f64,
+    jf: f64,
+    tau: f64,
     pub(crate) ia: usize,
     pub(crate) ib: usize,
 }
@@ -146,6 +152,10 @@ impl Joint {
             loss_work: 0.0,
             raw_prev: 0.0,
             imp: Vector::ZERO,
+            u0: 0.0,
+            jm: 0.0,
+            jf: 0.0,
+            tau: 0.0,
             ia: WORLD,
             ib: WORLD,
         };
@@ -237,11 +247,23 @@ fn response(a: &Option<&mut Body>, b: &Option<&mut Body>, ra: Vector, rb: Vector
 /// direction at a time as plain PBD does, converges even when a body's translation and
 /// rotation respond very differently.
 fn solve_block(a: &Option<&mut Body>, b: &Option<&mut Body>, ra: Vector, rb: Vector, d: Vector, basis: &[Vector]) -> Vector {
+    solve_in(basis, d, |p| response(a, b, ra, rb, p))
+}
+
+/// The same for a rotation: the angular impulse that removes the relative spin `d` within
+/// the directions in `basis`, through both bodies' inverse inertia.
+fn solve_spin(a: &Option<&mut Body>, b: &Option<&mut Body>, d: Vector, basis: &[Vector]) -> Vector {
+    let inv = |o: &Option<&mut Body>, l: Vector| o.as_ref().map_or(Vector::ZERO, |x| x.inv_i_world(l));
+    solve_in(basis, d, |l| inv(a, l) + inv(b, l))
+}
+
+/// Solve K·x = d within the span of `basis` (up to three directions), K given as a map.
+fn solve_in(basis: &[Vector], d: Vector, k_of: impl Fn(Vector) -> Vector) -> Vector {
     let n = basis.len();
     let mut k = [[0.0f64; 3]; 3];
     let mut rhs = [0.0f64; 3];
     for j in 0..n {
-        let col = response(a, b, ra, rb, basis[j]);
+        let col = k_of(basis[j]);
         for i in 0..n {
             k[i][j] = basis[i].dot(col);
         }
@@ -408,24 +430,152 @@ impl Joint {
         }
     }
 
-    /// Motor, friction, drag and brake about the free axis, then the joint's readouts.
-    pub(crate) fn solve_velocities(&mut self, bodies: &mut [Body], h: f64) {
-        self.force = self.imp.length() / (h * h);
+    /// RATTLE: take out the relative velocity the joint forbids (at the anchor, and the spin
+    /// it locks), so velocity impulses from motors, friction, contacts or a large force on a
+    /// light part travel through the whole mechanism at once instead of being undone by the
+    /// next position solve, which would turn their energy into heat.
+    pub(crate) fn project_velocities(&mut self, bodies: &mut [Body]) {
         let (mut a, mut b) = pair(bodies, self.ia, self.ib);
+        let movable = |o: &Option<&mut Body>| o.as_ref().is_some_and(|x| !x.frozen());
+        if !movable(&a) && !movable(&b) {
+            return;
+        }
         let (fa, fb) = (frame(&a), frame(&b));
         let aw = fa.q * self.axa;
-        let awake = a.as_ref().is_some_and(|x| !x.frozen()) || b.as_ref().is_some_and(|x| !x.frozen());
-        self.drive = 0.0;
-        self.loss = 0.0;
-        if awake {
-            match self.kind {
-                JointKind::Hinge => self.hinge_velocity(&mut a, &mut b, aw, h),
-                JointKind::Slider => self.slider_velocity(&mut a, &mut b, fa, fb, aw, h),
-                JointKind::Weld => {}
+        let t1 = perpendicular(aw);
+        let t2 = aw.cross(t1);
+        // Spin.
+        let wa = a.as_ref().map_or(Vector::ZERO, |x| x.w);
+        let wb = b.as_ref().map_or(Vector::ZERO, |x| x.w);
+        let all = [Vector::X, Vector::Y, Vector::Z];
+        let across = [t1, t2];
+        let spin_basis: &[Vector] = if self.kind == JointKind::Hinge { &across } else { &all };
+        let l = solve_spin(&a, &b, wb - wa, spin_basis);
+        if l != Vector::ZERO {
+            if let Some(a) = a.as_mut().filter(|x| !x.frozen()) {
+                a.w += a.inv_i_world(l);
+            }
+            if let Some(b) = b.as_mut().filter(|x| !x.frozen()) {
+                b.w -= b.inv_i_world(l);
             }
         }
-        // Readouts.
+        // The anchor.
+        let (ra, rb) = (fa.q * self.la, fb.q * self.lb);
+        let at = |o: &Option<&mut Body>, r: Vector| o.as_ref().map_or(Vector::ZERO, |x| x.v + x.w.cross(r));
+        let u = at(&b, rb) - at(&a, ra);
+        let lin_basis: &[Vector] = if self.kind == JointKind::Slider { &across } else { &all };
+        let p = solve_block(&a, &b, ra, rb, u, lin_basis);
+        if p != Vector::ZERO {
+            if let Some(a) = a.as_mut() {
+                a.apply_impulse(ra, p);
+            }
+            if let Some(b) = b.as_mut() {
+                b.apply_impulse(rb, -p);
+            }
+        }
+    }
+
+    /// The free axis's rate (hinge: rad/s of b relative to a; slider: m/s along the axis),
+    /// its effective inverse inertia for an impulse between the two bodies, and that impulse.
+    fn dof_rate(&self, a: &Option<&mut Body>, b: &Option<&mut Body>, fa: Frame, fb: Frame, aw: Vector) -> f64 {
+        match self.kind {
+            JointKind::Hinge => b.as_ref().map_or(0.0, |x| x.w.dot(aw)) - a.as_ref().map_or(0.0, |x| x.w.dot(aw)),
+            JointKind::Slider => self.anchor_rate(a, b, fa, fb, aw),
+            JointKind::Weld => 0.0,
+        }
+    }
+
+    fn dof_k(&self, a: &Option<&mut Body>, b: &Option<&mut Body>, fa: Frame, fb: Frame, aw: Vector) -> f64 {
+        match self.kind {
+            JointKind::Hinge => w_ang(a, aw) + w_ang(b, aw),
+            JointKind::Slider => w_lin(a, fa.q * self.la, aw) + w_lin(b, fb.q * self.lb, aw),
+            JointKind::Weld => 0.0,
+        }
+    }
+
+    fn dof_push(&self, a: &mut Option<&mut Body>, b: &mut Option<&mut Body>, fa: Frame, fb: Frame, aw: Vector, j: f64) {
+        match self.kind {
+            JointKind::Hinge => {
+                if let Some(a) = a.as_mut().filter(|x| !x.frozen()) {
+                    a.w -= a.inv_i_world(aw * j);
+                }
+                if let Some(b) = b.as_mut().filter(|x| !x.frozen()) {
+                    b.w += b.inv_i_world(aw * j);
+                }
+            }
+            JointKind::Slider => {
+                if let Some(a) = a.as_mut() {
+                    a.apply_impulse(fa.q * self.la, -aw * j);
+                }
+                if let Some(b) = b.as_mut() {
+                    b.apply_impulse(fb.q * self.lb, aw * j);
+                }
+            }
+            JointKind::Weld => {}
+        }
+    }
+
+    /// Start of the velocity phase: the reaction the position solve needed, the free axis's
+    /// rate as it left it, and this substep's friction bound.
+    pub(crate) fn begin_velocities(&mut self, bodies: &mut [Body], h: f64) {
+        self.force = self.imp.length() / (h * h);
+        self.jm = 0.0;
+        self.jf = 0.0;
+        let (a, b) = pair(bodies, self.ia, self.ib);
         let (fa, fb) = (frame(&a), frame(&b));
+        self.u0 = self.dof_rate(&a, &b, fa, fb, fa.q * self.axa);
+        // A hinge's load friction goes with its bearing load; a slider's with its side load,
+        // which is all of its positional reaction.
+        self.tau = self.friction + self.brake + self.friction_load * self.force + self.damping * self.u0.abs();
+    }
+
+    /// One pass of the motor and of friction, drag and brake about the free axis, as
+    /// impulses accumulated over the passes (each clamped to what it may give in a substep),
+    /// with the joints' velocity projection between passes: so the motor drives, and friction
+    /// holds, the whole mechanism behind the joint rather than just the two parts on it.
+    pub(crate) fn solve_velocity_rows(&mut self, bodies: &mut [Body], h: f64) {
+        if self.kind == JointKind::Weld || (self.motor.is_none() && self.tau <= 0.0) {
+            return;
+        }
+        let (mut a, mut b) = pair(bodies, self.ia, self.ib);
+        if !(a.as_ref().is_some_and(|x| !x.frozen()) || b.as_ref().is_some_and(|x| !x.frozen())) {
+            return;
+        }
+        let (fa, fb) = (frame(&a), frame(&b));
+        let aw = fa.q * self.axa;
+        let k = self.dof_k(&a, &b, fa, fb, aw);
+        if k <= 0.0 {
+            return;
+        }
+        if let Some(m) = self.motor {
+            let lim = m.max * h;
+            let u = self.dof_rate(&a, &b, fa, fb, aw);
+            let acc = (self.jm + (m.speed - u) / k).clamp(if m.one_way { 0.0 } else { -lim }, lim);
+            let dj = acc - self.jm;
+            self.jm = acc;
+            self.dof_push(&mut a, &mut b, fa, fb, aw, dj);
+        }
+        if self.tau > 0.0 {
+            let u = self.dof_rate(&a, &b, fa, fb, aw);
+            let acc = (self.jf - u / k).clamp(-self.tau * h, self.tau * h);
+            let dj = acc - self.jf;
+            self.jf = acc;
+            self.dof_push(&mut a, &mut b, fa, fb, aw, dj);
+        }
+    }
+
+    /// End of the velocity phase: the work the motor did and friction took (an impulse J
+    /// moving a rate from u0 to u1 does J·(u0 + u1)/2 of work, exactly), then the readouts.
+    pub(crate) fn end_velocities(&mut self, bodies: &mut [Body], h: f64) {
+        let (a, b) = pair(bodies, self.ia, self.ib);
+        let (fa, fb) = (frame(&a), frame(&b));
+        let aw = fa.q * self.axa;
+        let u1 = self.dof_rate(&a, &b, fa, fb, aw);
+        let mean = 0.5 * (self.u0 + u1);
+        self.drive_work += self.jm * mean;
+        self.loss_work += (-self.jf * mean).max(0.0);
+        self.drive = self.jm / h;
+        self.loss = self.jf / h;
         let raw = self.raw_value(fa, fb);
         match self.kind {
             JointKind::Hinge => {
@@ -436,55 +586,15 @@ impl Joint {
                     d += std::f64::consts::TAU;
                 }
                 self.value += d;
-                let wa = a.as_ref().map_or(Vector::ZERO, |x| x.w);
-                let wb = b.as_ref().map_or(Vector::ZERO, |x| x.w);
-                self.rate = (wb - wa).dot(aw);
+                self.rate = u1;
             }
             JointKind::Slider => {
                 self.value = raw;
-                self.rate = self.anchor_rate(&a, &b, fa, fb, aw);
+                self.rate = u1;
             }
             JointKind::Weld => {}
         }
         self.raw_prev = raw;
-        self.drive_work += self.drive * self.rate * h;
-        self.loss_work += self.loss.abs() * self.rate.abs() * h;
-    }
-
-    fn hinge_velocity(&mut self, a: &mut Option<&mut Body>, b: &mut Option<&mut Body>, aw: Vector, h: f64) {
-        let k = w_ang(a, aw) + w_ang(b, aw);
-        if k <= 0.0 {
-            return;
-        }
-        let rel = |a: &Option<&mut Body>, b: &Option<&mut Body>| {
-            b.as_ref().map_or(0.0, |x| x.w.dot(aw)) - a.as_ref().map_or(0.0, |x| x.w.dot(aw))
-        };
-        let push = |a: &mut Option<&mut Body>, b: &mut Option<&mut Body>, j: f64| {
-            if let Some(a) = a {
-                if !a.frozen() {
-                    a.w -= a.inv_i_world(aw * j);
-                }
-            }
-            if let Some(b) = b {
-                if !b.frozen() {
-                    b.w += b.inv_i_world(aw * j);
-                }
-            }
-        };
-        if let Some(m) = self.motor {
-            let lim = m.max * h;
-            let j = (m.speed - rel(a, b)) / k;
-            let j = if m.one_way { j.clamp(0.0, lim) } else { j.clamp(-lim, lim) };
-            push(a, b, j);
-            self.drive = j / h;
-        }
-        let u = rel(a, b);
-        let tau = self.friction + self.brake + self.friction_load * self.force + self.damping * u.abs();
-        if tau > 0.0 {
-            let j = (-u / k).clamp(-tau * h, tau * h);
-            push(a, b, j);
-            self.loss = j / h;
-        }
     }
 
     fn anchor_rate(&self, a: &Option<&mut Body>, b: &Option<&mut Body>, fa: Frame, fb: Frame, aw: Vector) -> f64 {
@@ -493,37 +603,5 @@ impl Joint {
         let va = a.as_ref().map_or(Vector::ZERO, |x| x.v + x.w.cross(ra));
         let vb = b.as_ref().map_or(Vector::ZERO, |x| x.v + x.w.cross(rb));
         (vb - va).dot(aw)
-    }
-
-    fn slider_velocity(&mut self, a: &mut Option<&mut Body>, b: &mut Option<&mut Body>, fa: Frame, fb: Frame, aw: Vector, h: f64) {
-        let ra = fa.q * self.la;
-        let rb = fb.q * self.lb;
-        let k = w_lin(a, ra, aw) + w_lin(b, rb, aw);
-        if k <= 0.0 {
-            return;
-        }
-        let push = |a: &mut Option<&mut Body>, b: &mut Option<&mut Body>, j: f64| {
-            if let Some(a) = a {
-                a.apply_impulse(ra, -aw * j);
-            }
-            if let Some(b) = b {
-                b.apply_impulse(rb, aw * j);
-            }
-        };
-        if let Some(m) = self.motor {
-            let lim = m.max * h;
-            let j = (m.speed - self.anchor_rate(a, b, fa, fb, aw)) / k;
-            let j = if m.one_way { j.clamp(0.0, lim) } else { j.clamp(-lim, lim) };
-            push(a, b, j);
-            self.drive = j / h;
-        }
-        let u = self.anchor_rate(a, b, fa, fb, aw);
-        let side = self.force; // the slider's positional reaction is all across the axis (or at a limit)
-        let f = self.friction + self.brake + self.friction_load * side + self.damping * u.abs();
-        if f > 0.0 {
-            let j = (-u / k).clamp(-f * h, f * h);
-            push(a, b, j);
-            self.loss = j / h;
-        }
     }
 }

@@ -4,7 +4,7 @@
 // CPU falls behind, simulated time simply runs slower and the reported speed drops.
 
 import { WASM_BASE64 } from './wasm-bytes';
-import { OUT_CALLS, SNAP_HEADER, SNAP_STRIDE, SUBSTEP, type ToWorker, type FromWorker, type Bench } from './protocol';
+import { CYL_STRIDE, OUT_CALLS, SNAP_HEADER, SNAP_STRIDE, SUBSTEP, type ToWorker, type FromWorker, type Bench } from './protocol';
 
 interface Kernel {
   memory: WebAssembly.Memory;
@@ -44,6 +44,22 @@ let speed = 1;
 let stepsPerSec = 0;
 const MAX_TICK_STEPS = 120; // keep each tick short so the worker stays responsive
 let traceAt = 0;
+/** The kernel trapped (a Rust panic): its state can no longer be trusted, so nothing more runs. */
+let dead = false;
+
+function crashed(e: unknown) {
+  if (dead) return;
+  dead = true;
+  let why = '';
+  try {
+    const p = (k.fo_panic as () => number)();
+    const n = (k.fo_panic_len as () => number)();
+    why = new TextDecoder().decode(new Uint8Array(k.memory.buffer, p, n).slice());
+  } catch {
+    // The message is a nicety; the trap itself is what matters.
+  }
+  post({ t: 'crash', message: why || (e instanceof Error ? e.message : String(e)) });
+}
 
 function f64(ptr: number, n: number) {
   return new Float64Array(k.memory.buffer, ptr, n);
@@ -92,16 +108,34 @@ function snapshot() {
     trace = Array.from({ length: asm[0] || 1 }, (_, c) => out((k.fo_asm_trace as (c: number) => number)(c)));
   }
   const joints = out((k.fo_joints as () => number)());
+  const cyls = out((k.fo_cyls as () => number)());
+  let cylTrace: [number, number[]][] | undefined;
+  if (trace) {
+    cylTrace = [];
+    for (let i = 0; i < (cyls[0] ?? 0); i++) {
+      const id = cyls[1 + i * CYL_STRIDE];
+      cylTrace.push([id, out((k.fo_cyl_trace as (id: number) => number)(id))]);
+    }
+  }
   const ptr = k.fo_snapshot();
   const len = k.fo_snapshot_len();
   const src = f64(ptr, len);
   let buf = spare.pop();
   if (!buf || buf.byteLength < len * 8) buf = new ArrayBuffer(Math.max(len * 8, 4096));
   new Float64Array(buf, 0, len).set(src);
-  post({ t: 'snap', buf, len, speed, stepsPerSec, asm, joints, trace }, [buf]);
+  post({ t: 'snap', buf, len, speed, stepsPerSec, asm, joints, trace, cyls, cylTrace }, [buf]);
 }
 
 function tick() {
+  if (dead) return;
+  try {
+    tickOnce();
+  } catch (e) {
+    crashed(e);
+  }
+}
+
+function tickOnce() {
   const now = performance.now();
   const wall = Math.min((now - last) / 1000, 0.25);
   last = now;
@@ -129,8 +163,15 @@ function tick() {
 }
 
 ctx.onmessage = (ev: MessageEvent<ToWorker>) => {
-  const m = ev.data;
-  if (!k) return;
+  if (!k || dead) return;
+  try {
+    handle(ev.data);
+  } catch (e) {
+    crashed(e);
+  }
+};
+
+function handle(m: ToWorker) {
   switch (m.t) {
     case 'add': {
       const [a, b, c] = m.params;
@@ -210,8 +251,15 @@ ctx.onmessage = (ev: MessageEvent<ToWorker>) => {
     case 'recycle':
       spare.push(m.buf);
       break;
+    case 'cylAdd': {
+      const ptr = (k.fo_in as (n: number) => number)(m.input.length);
+      f64(ptr, m.input.length).set(m.input);
+      const id = (k.fo_cyl_add as () => number)();
+      post({ t: 'ret', req: m.req, value: id > 0 ? [id, ...out((k.fo_out as () => number)())] : [id] });
+      break;
+    }
   }
-};
+}
 
 async function boot() {
   try {

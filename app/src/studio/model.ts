@@ -229,8 +229,55 @@ export const TEMPLATES: { key: string; name: string; blurb: string; make: () => 
         { id: 4, kind: 'revolve', name: 'Ring groove', axis: 'v', angle: 360, op: 'cut',
           sketch: sk(PLANES.front, [{ id: 1, kind: 'rect', c: [34, 26.5], w: 4, h: 1.6, angle: 0 }]) },
         { id: 5, kind: 'pattern', name: 'Ring grooves', of: [4], mode: 'linear', axis: 'y', count: 3, angle: 360, spacing: -4.5 },
+        { id: 6, kind: 'extrude', name: 'Gap for the rod', dir: 'two', dist: 18, twist: 0, op: 'cut',
+          sketch: sk(PLANES.right, [{ id: 1, kind: 'rect', c: [0, 0], w: 30, h: 30, angle: 0 }]) },
       ],
     }),
+  },
+  {
+    key: 'crankshaft',
+    name: 'Crankshaft',
+    blurb: 'A single’s crank: 54 mm stroke, flywheel on the end',
+    make: () => ({
+      name: 'Crankshaft 54 mm',
+      material: 'steel-1045',
+      features: [
+        { id: 1, kind: 'extrude', name: 'Main shaft', dir: 'two', dist: 110, twist: 0, op: 'join',
+          sketch: sk({ ...PLANES.front, o: [0, 0, 10] }, [{ id: 1, kind: 'circle', c: [0, 0], d: 20 }]) },
+        { id: 2, kind: 'extrude', name: 'Web', dir: 'one', dist: 8, twist: 0, op: 'join',
+          sketch: sk({ ...PLANES.front, o: [0, 0, 10] }, [{ id: 1, kind: 'circle', c: [0, 0], d: 76 }]) },
+        { id: 3, kind: 'mirror', name: 'Second web', of: [2], plane: 'xy', offset: 0 },
+        { id: 4, kind: 'extrude', name: 'Crank pin', dir: 'two', dist: 22, twist: 0, op: 'join',
+          sketch: sk(PLANES.front, [{ id: 1, kind: 'circle', c: [0, CRANK_THROW], d: 24 }]) },
+        { id: 5, kind: 'extrude', name: 'Flywheel', dir: 'one', dist: 22, twist: 0, op: 'join',
+          sketch: sk({ ...PLANES.front, o: [0, 0, 40] }, [{ id: 1, kind: 'circle', c: [0, 0], d: 180 }]) },
+      ],
+    }),
+  },
+  {
+    key: 'rod',
+    name: 'Connecting rod',
+    blurb: '84 mm between centres: Ø24 crank pin, Ø16 wrist pin',
+    make: () => ({
+      name: 'Connecting rod 84',
+      material: 'steel-1045',
+      features: [
+        { id: 1, kind: 'extrude', name: 'Rod', dir: 'two', dist: 16, twist: 0, op: 'join',
+          sketch: sk(PLANES.front, [
+            { id: 1, kind: 'circle', c: [0, 0], d: 38 },
+            { id: 2, kind: 'rect', c: [0, ROD_LENGTH / 2], w: 12, h: ROD_LENGTH, angle: 0 },
+            { id: 3, kind: 'circle', c: [0, ROD_LENGTH], d: 24 },
+            { id: 4, kind: 'circle', c: [0, 0], d: 24, hole: true },
+            { id: 5, kind: 'circle', c: [0, ROD_LENGTH], d: 16, hole: true },
+          ]) },
+      ],
+    }),
+  },
+  {
+    key: 'block',
+    name: 'Single block',
+    blurb: 'Crankcase, Ø68 bore and closed head in one: 8.5 : 1 with the crank and rod',
+    make: () => blockDesign(HEAD_AT),
   },
   {
     key: 'flywheel',
@@ -310,6 +357,47 @@ export const TEMPLATES: { key: string; name: string; blurb: string; make: () => 
     }),
   },
 ];
+
+/** The engine templates fit together: crank axis on the block's Z axis, bore up its Y axis. */
+export const CRANK_THROW = 27;
+/** The block's underside, below the crank axis: the flywheel (Ø180) clears the bench. */
+export const BLOCK_BASE = -100;
+export const ROD_LENGTH = 84;
+/** The piston template's crown, above its wrist pin. */
+export const PISTON_CROWN = 30;
+/** Where the block's head closes the bore, above the crank axis: 7.2 mm over the crown at top
+ *  dead centre, which with the Ø68 bore and 54 mm stroke makes 8.5 : 1 (gap = stroke / (CR − 1)). */
+export const HEAD_AT = CRANK_THROW + ROD_LENGTH + PISTON_CROWN + (2 * CRANK_THROW) / 7.5;
+
+/** The single block, its head underside `head` mm above the crank axis. */
+export function blockDesign(head: number): Omit<PartDesign, 'id' | 'rev'> {
+  const h = Math.round(head * 100) / 100;
+  return {
+    name: 'Single block Ø68',
+    material: 'alu-6061',
+    features: [
+      { id: 1, kind: 'extrude', name: 'Base plate', dir: 'one', dist: 10, twist: 0, op: 'join',
+        sketch: sk({ ...PLANES.top, o: [0, BLOCK_BASE, 0] }, [{ id: 1, kind: 'rect', c: [0, 0], w: 150, h: 100, angle: 0 }]) },
+      { id: 2, kind: 'extrude', name: 'Bearing pedestal', dir: 'one', dist: 10, twist: 0, op: 'join',
+        sketch: sk({ ...PLANES.front, o: [0, 0, 20] }, [
+          { id: 1, kind: 'rect', c: [0, -45.5], w: 56, h: 91, angle: 0 },
+          { id: 2, kind: 'circle', c: [0, 0], d: 56 },
+          { id: 3, kind: 'circle', c: [0, 0], d: 20, hole: true },
+        ]) },
+      { id: 3, kind: 'mirror', name: 'Second pedestal', of: [2], plane: 'xy', offset: 0 },
+      { id: 4, kind: 'extrude', name: 'Side wall', dir: 'two', dist: 60, twist: 0, op: 'join',
+        sketch: sk(PLANES.front, [{ id: 1, kind: 'rect', c: [57, -18], w: 10, h: 146, angle: 0 }]) },
+      { id: 5, kind: 'mirror', name: 'Second side wall', of: [4], plane: 'yz', offset: 0 },
+      { id: 6, kind: 'extrude', name: 'Deck', dir: 'one', dist: 10, twist: 0, op: 'join',
+        sketch: sk({ ...PLANES.top, o: [0, 50, 0] }, [{ id: 1, kind: 'rect', c: [0, 0], w: 124, h: 60, angle: 0 }, { id: 2, kind: 'circle', c: [0, 0], d: 68, hole: true }]) },
+      { id: 7, kind: 'revolve', name: 'Cylinder and head', axis: 'v', angle: 360, op: 'join',
+        sketch: sk(PLANES.front, [{ id: 1, kind: 'poly', pts: [[34, 59], [44, 59], [44, h + 12], [0, h + 12], [0, h], [34, h]] }]) },
+      { id: 8, kind: 'revolve', name: 'Fin', axis: 'v', angle: 360, op: 'join',
+        sketch: sk(PLANES.front, [{ id: 1, kind: 'rect', c: [50, 78], w: 14, h: 2.5, angle: 0 }]) },
+      { id: 9, kind: 'pattern', name: 'Fins', of: [8], mode: 'linear', axis: 'y', count: 7, angle: 360, spacing: 10 },
+    ],
+  };
+}
 
 export function fromTemplate(key: string): PartDesign {
   const t = TEMPLATES.find((x) => x.key === key) ?? TEMPLATES[0];

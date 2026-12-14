@@ -329,7 +329,7 @@ export interface GasState {
 
 const STATE_HEADER = 48, STATE_GAS = 32;
 
-function decodeGas(g: number[], o: number): GasState | null {
+export function decodeGas(g: number[], o: number): GasState | null {
   if (!g[o]) return null;
   return {
     cycle: g[o + 1], p: g[o + 2], t: g[o + 3], map: g[o + 4], lambda: g[o + 5], wall: g[o + 6], fuelRate: g[o + 7],

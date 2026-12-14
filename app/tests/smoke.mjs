@@ -191,6 +191,71 @@ await phone.screenshot({ path: `${SHOTS}/phone-engine.png` });
 const overflow = await phone.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
 if (overflow) fail('page scrolls sideways on a phone');
 
+await phone.close();
+
+// An engine of your own: the Part Studio's template single (block, crankshaft, rod, piston) set
+// out and joined, its cylinder measured from the solids, started on the starter and run on the
+// dyno; then its block rebuilt in place with the head 1.5 mm lower, which must raise the
+// compression, the torque and the efficiency the way the physics says.
+const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
+const own = await ctx.newPage();
+own.on('pageerror', (e) => errors.push(String(e)));
+await own.goto(URL);
+await own.waitForFunction(() => window.__oe?.store.getState().ready && window.__oe.store.getState().booted, null, { timeout: 90000 });
+const single = await own.evaluate(async () => {
+  const { store, kernel, cyl } = window.__oe;
+  const S = () => store.getState();
+  const wait = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const l = await cyl.layOutSingle(60);
+  if (!l) return { problem: 'the template single could not be set out' };
+  await cyl.draftCylinder(l.piston);
+  if (S().cylDraft?.problem) return { problem: S().cylDraft.problem };
+  await cyl.makeCylinder();
+  const c = S().cyls[0];
+  if (!c) return { problem: S().note ?? 'no cylinder was made' };
+  cyl.crankCyls(true);
+  await wait(1500);
+  cyl.crankCyls(false);
+  await wait(2500);
+  const running = kernel.snap.cyls.get(c.id)?.rpm ?? 0;
+  const dyno = async () => {
+    const m = S().cyls[0];
+    cyl.setCylCtl(m.joints.main, { throttle: 1 });
+    const v = await kernel.list('fo_dyno_point', m.joints.main, 3000, 1.5, 12);
+    return { cr: m.made.cr, torque: v[1], kw: v[2] / 1000, eta: v[2] / (v[3] * 43.4e6), fired: v[7], cycles: v[6] };
+  };
+  const a = await dyno();
+  const block = S().parts.find((p) => p.uid === l.block);
+  const d = { ...block.spec.design, features: cyl.blockDesign(27 + 84 + 30 + 54 / 9.5).features, rev: block.spec.design.rev + 1 };
+  await cyl.replaceOnBench(d);
+  const b = S().cyls.length ? await dyno() : null;
+  return { running, a, b, note: S().note };
+});
+if (single.problem) fail(`your own engine: ${single.problem}`);
+else {
+  const { a, b } = single;
+  const line = (x) => `${x.cr.toFixed(2)}:1 ${x.torque.toFixed(2)} N·m ${x.kw.toFixed(2)} kW η ${(100 * x.eta).toFixed(1)} % (${x.fired}/${x.cycles} fired)`;
+  console.log(`Your own single: runs at ${single.running.toFixed(0)} rpm after the starter; dyno at 3000 rpm ${line(a)}${b ? `; head lowered: ${line(b)}` : ''}`);
+  if (single.running < 1500) fail('the template single did not start and run on its own');
+  if (Math.abs(a.cr - 8.5) > 0.15) fail(`the template single measured ${a.cr.toFixed(2)}:1, not 8.5:1`);
+  const bmep = (x) => (4 * Math.PI * x.torque) / 196e-6 / 1e5;
+  if (bmep(a) < 8.5 || bmep(a) > 10.5) fail(`full-throttle BMEP ${bmep(a).toFixed(2)} bar is outside 8.5–10.5 bar`);
+  if (a.fired < a.cycles) fail('a cycle misfired on the dyno');
+  if (!b) fail(`rebuilding the block lost the cylinder: ${single.note}`);
+  else {
+    if (Math.abs(b.cr - 10.5) > 0.2) fail(`the rebuilt block measured ${b.cr.toFixed(2)}:1, not 10.5:1`);
+    const gain = b.torque / a.torque;
+    if (gain < 1.02 || gain > 1.1) fail(`8.5 → 10.5:1 changed torque by ×${gain.toFixed(3)} (expected 1.02–1.10)`);
+    if (!(b.eta > a.eta)) fail('higher compression did not raise brake efficiency');
+  }
+}
+await own.evaluate(() => window.__oe.store.setState({ panel: 'engine' }));
+await own.getByRole('button', { name: 'Dyno', exact: true }).first().click();
+await own.getByRole('button', { name: 'Run a power curve' }).first().click();
+await own.waitForSelector('.dyno-verdict', { timeout: 60000 });
+await own.screenshot({ path: `${SHOTS}/own-engine.png` });
+await ctx.close();
+
 if (errors.length) fail('console errors:\n' + errors.join('\n'));
 await browser.close();
 console.log(process.exitCode ? 'smoke test FAILED' : 'smoke test passed');

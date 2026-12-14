@@ -11,8 +11,12 @@ import {
 import { Studio } from '../studio/Studio';
 import { deleteDesign, openStudio, useStudio } from '../studio/state';
 import {
-  cancelJoint, designSpec, editJoint, groundSelected, jointable, jointPick, JOINT_NAMES, makeJoint, removeJoint, setMotor, type JointKind, type JointRec,
+  cancelJoint, designSpec, editJoint, groundSelected, jointable, jointPick, JOINT_NAMES, makeJoint, removeJoint, setJointProps, setMotor, type JointKind, type JointRec,
 } from '../store';
+import { cancelCylDraft, crankCyls, draftCylinder, layOutSingle, makeCylinder, removeCylinder, replaceOnBench, setCrankLoad, setCylCtl } from '../store';
+import { blockDesign } from '../studio/model';
+const cylHooks = { draftCylinder, makeCylinder, cancelCylDraft, removeCylinder, setCylCtl, setCrankLoad, crankCyls, layOutSingle, replaceOnBench, setJointProps, blockDesign };
+import { PistonSection, YourEngines } from './CylPanel';
 import { Designer } from './Designer';
 import { EnginePanel, engineSummary, useTick } from './EnginePanel';
 import { PartIcon } from './PartIcon';
@@ -52,6 +56,7 @@ export function App({ boot }: { boot: Saved | null }) {
         kernel: k, view: v, store: useStore,
         engine: { fitPart, engineState, engineInfo, setControl, setDesign, socketPose, kitPose, CONTROL },
         joints: { jointPick, makeJoint, editJoint, setMotor, removeJoint, groundSelected },
+        cyl: cylHooks,
       };
       v.setEngine(await loadEngineInfo(k));
       v.setKitSpan(kitSpan());
@@ -74,14 +79,20 @@ export function App({ boot }: { boot: Saved | null }) {
 
   useEffect(() => {
     const onUp = (e: KeyboardEvent) => {
-      if (e.key === 's' || e.key === 'S') setControl(CONTROL.starter, 0);
+      if (e.key === 's' || e.key === 'S') {
+        setControl(CONTROL.starter, 0);
+        crankCyls(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (useStudio.getState().open) return; // the Part Studio has its own keys
       const t = e.target as HTMLElement;
       if (t.closest('input, select, textarea')) return;
       if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) {
-        if (!e.repeat) setControl(CONTROL.starter, 1);
+        if (!e.repeat) {
+          setControl(CONTROL.starter, 1);
+          crankCyls(true);
+        }
         return;
       }
       if ((e.key === 'c' || e.key === 'C') && !e.ctrlKey && !e.metaKey) return setCutaway(!useStore.getState().cutaway);
@@ -129,7 +140,10 @@ export function App({ boot }: { boot: Saved | null }) {
     };
     window.addEventListener('keydown', onKey);
     window.addEventListener('keyup', onUp);
-    window.addEventListener('blur', () => setControl(CONTROL.starter, 0));
+    window.addEventListener('blur', () => {
+      setControl(CONTROL.starter, 0);
+      crankCyls(false);
+    });
     return () => {
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('keyup', onUp);
@@ -193,7 +207,7 @@ export function App({ boot }: { boot: Saved | null }) {
             <button role="tab" aria-selected={s.panel === 'part'} className={s.panel === 'part' ? 'on' : ''} disabled={!sel} onClick={() => useStore.setState({ panel: 'part' })}>{sel ? sel.spec.name : 'Part'}</button>
           </div>
           {s.panel === 'part' && sel ? (sel.spec.kit != null ? <KitInspector uid={sel.uid} /> : <Inspector uid={sel.uid} />)
-            : !s.ready ? <EmptyInspector /> : s.panel === 'design' ? <Designer /> : <EnginePanel />}
+            : !s.ready ? <EmptyInspector /> : s.panel === 'design' ? <Designer /> : <><YourEngines /><EnginePanel /></>}
         </aside>
       </main>
       {s.help && <Help />}
@@ -213,7 +227,7 @@ function TopBar() {
     <header className="top">
       <div className="brand">
         <h1>Open Engine</h1>
-        <span>Sprint 4 · design any part</span>
+        <span>Sprint 5 · engines of your own</span>
       </div>
       <div className="transport" role="group" aria-label="Simulation">
         <button className="primary" onClick={() => setRun(!s.paused)} aria-label={s.paused ? 'Run simulation' : 'Pause simulation'} title="Space">
@@ -474,6 +488,7 @@ function Inspector({ uid }: { uid: number }) {
         </div>
       )}
       <PartJoints uid={rec.uid} />
+      <PistonSection uid={rec.uid} />
       <div className="row">
         <button onClick={focusSelected} title="F">Focus</button>
         <button onClick={() => void duplicateSelected()} title="Ctrl+D">Duplicate</button>
@@ -592,8 +607,9 @@ function Help() {
           <tbody>{rows.map(([k, v]) => <tr key={k}><th>{k}</th><td>{v}</td></tr>)}</tbody>
         </table>
         <p className="muted small">
-          This is Sprint 4 of the roadmap: design any part in the Part Studio, put parts together with joints and motors, and run them; or design an engine
-          (one or two cylinders, any bore, stroke, rod, compression and cam timing), build it and run it. The physics kernel (Rust, compiled to WebAssembly, {useStore.getState().wasmKiB} KiB) simulates
+          This is Sprint 5 of the roadmap: design any part in the Part Studio, put parts together with joints and motors, make a cylinder from your own
+          piston, crank and head, and run it on a dyno; or design a kit engine (one or two cylinders, any bore, stroke, rod, compression and cam timing),
+          build it and run it. The physics kernel (Rust, compiled to WebAssembly, {useStore.getState().wasmKiB} KiB) simulates
           every part's mass and inertia, contact and friction, the joints that hold the engine together, and the gas in the cylinder: valve flow, the carburettor,
           the flame, heat loss to the walls and the exhaust, at up to 10,000 steps per second.
         </p>
@@ -709,7 +725,51 @@ function JointRow({ j, other }: { j: JointRec; other: string }) {
           </label>
         </div>
       )}
+      {(revolve || slide) && <JointPropsView j={j} />}
     </div>
+  );
+}
+
+/** A joint's friction and damping, and a slider's stops, as the kernel has them. */
+function JointPropsView({ j }: { j: JointRec }) {
+  const [open, setOpen] = useState(false);
+  const [info, setInfo] = useState<number[]>([]);
+  useEffect(() => {
+    if (open) void kernelRef()?.list('fo_joint_info', j.id).then(setInfo);
+  }, [open, j.id, j.props]);
+  const revolve = j.kind === 1;
+  const num = (v: string) => (v.trim() === '' || !Number.isFinite(+v) ? null : +v);
+  const stop = (k: 'lo' | 'hi', v: number) => (
+    <label>
+      <span>{k === 'lo' ? 'Stop below' : 'Stop above'}</span>
+      <input type="number" step={1} placeholder="none" value={Number.isFinite(v) ? +(v * 1000).toFixed(1) : ''} aria-label={`${k === 'lo' ? 'Lower' : 'Upper'} travel stop, mm from where the joint was made`}
+        onChange={(e) => setJointProps(j.id, { [k]: num(e.target.value) == null ? null : num(e.target.value)! / 1000 })} />
+      <span className="muted">mm</span>
+    </label>
+  );
+  return (
+    <>
+      <button className="ghost toggle" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? 'Hide friction and stops' : revolve ? 'Friction' : 'Friction and stops'}</button>
+      {open && info.length >= 6 && (
+        <div className="joint-fields joint-props">
+          <label>
+            <span>Friction</span>
+            <input type="number" step={revolve ? 0.05 : 1} min={0} value={+info[0].toFixed(3)} aria-label={revolve ? 'Friction torque, N·m' : 'Friction force, N'}
+              onChange={(e) => num(e.target.value) != null && setJointProps(j.id, { friction: num(e.target.value)! })} />
+            <span className="muted">{revolve ? 'N·m' : 'N'}</span>
+          </label>
+          <label>
+            <span>Damping</span>
+            <input type="number" step={revolve ? 0.001 : 0.5} min={0} value={+info[2].toFixed(4)} aria-label={revolve ? 'Damping, N·m per rad/s' : 'Damping, N per m/s'}
+              onChange={(e) => num(e.target.value) != null && setJointProps(j.id, { damping: num(e.target.value)! })} />
+            <span className="muted">{revolve ? 'N·m·s' : 'N·s/m'}</span>
+          </label>
+          {!revolve && stop('lo', info[4])}
+          {!revolve && stop('hi', info[5])}
+          {info[1] > 0 && <p className="muted small">Plus {revolve ? `${(info[1] * 1000).toFixed(2)} mm` : info[1].toFixed(3)} × the load it carries{revolve ? ' (the bearing’s friction radius)' : ''}.</p>}
+        </div>
+      )}
+    </>
   );
 }
 

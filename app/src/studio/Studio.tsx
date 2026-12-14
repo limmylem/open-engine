@@ -8,7 +8,7 @@ import {
 } from './model';
 import {
   addFeature, addShape, attachStudioView, changeShape, choosePlane, closeStudio, deleteFeature, deleteShape, edit, editFeature, editSketch, finishSketch,
-  moveFeature, pickPlane, placeDesign, saveDesign, selectFeature, setTool, startFrom, useStudio,
+  moveFeature, pickPlane, placeDesign, saveDesign, selectFeature, setTool, startFrom, updateBench, useStudio,
 } from './state';
 import { normalOf, StudioView, type DrawTool } from './view';
 
@@ -71,6 +71,7 @@ export function Studio() {
   }, []);
 
   const d = st.design;
+  const bench = useStore((x) => (d ? x.parts.filter((p) => p.spec.design?.id === d.id).length : 0));
   const sel = d?.features.find((f) => f.id === st.feature) ?? null;
   const sk = d?.features.find((f) => f.id === st.sketching);
   const sketch = sk && (sk.kind === 'extrude' || sk.kind === 'revolve') ? sk.sketch : null;
@@ -96,6 +97,11 @@ export function Studio() {
         )}
         <span className="grow" />
         <button onClick={saveDesign} disabled={!d}>{st.dirty ? 'Save to My parts' : 'Saved'}</button>
+        {d && bench > 0 && (
+          <button onClick={() => void updateBench()} disabled={!st.built?.tri.length || st.sketching != null} title="Rebuild the copies on the bench where they are, keeping their joints">
+            Update the bench ({bench})
+          </button>
+        )}
         <button className="primary" onClick={() => void placeDesign()} disabled={!st.built?.tri.length || st.sketching != null}>Place on bench</button>
         <button onClick={closeStudio} aria-label="Close the Part Studio">Close</button>
       </header>

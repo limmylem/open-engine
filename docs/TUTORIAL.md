@@ -160,6 +160,36 @@ Every part so far came from the kit. In the **Part Studio** you make your own, t
 
 Joints work between any two parts you make: a shaft through a bearing block, a crank on a hinge, a slide in a guide. Press **Ground** to fix a part where it lies. Parts joined to each other stop colliding with each other, so a shaft can sit in its bore.
 
+## Build an engine from your own parts
+
+The kit engine's parts were designed for you. Here every part is a Part Studio part: you can open each one and change it, and the engine changes with it.
+
+1. **Set out a single.** On the **Engine** tab, press **Set out a single to build on**. Four Part Studio parts appear on the bench, already joined as you would join them:
+   - a finned aluminium block with its head, grounded;
+   - a steel crankshaft with its flywheel, on a revolute joint in the block's bearings;
+   - a steel connecting rod on the crank pin and the wrist pin;
+   - an aluminium piston on a slider up the bore.
+
+   All four are kept under **My parts**, and the Part Studio has them as templates.
+2. **Make the cylinder.** Click the piston to select it. In the inspector, press **Make a cylinder…**.
+   - The game follows your joints from the piston (slider, wrist pin, crank pin, main bearing) and measures the rest from the solids.
+   - It finds a Ø68.0 mm bore, a 54.0 mm stroke, 196 cc swept, and a compression ratio of **8.5 : 1**. The chamber's volume comes from subtracting every part from the bore's cylinder.
+   - Leave **Start it warm** ticked and press **Make cylinder**.
+3. **Start it.** On the **Engine** tab, your engine has its own card. Press and hold **Hold to start**. The starter turns it at 400 rpm, the first cycle fires, and it runs up to its rev limit of about 4,200 rpm. Use **Throttle** and **Load** to work it, and watch its pressure–volume loop.
+4. **Put it on the dyno.** Press **Dyno**, then **Run a power curve**. The bench pauses for a few seconds while the dyno holds the crank at eight speeds at full throttle. You get:
+   - **15–16 N·m** of torque from 1,250 to 3,200 rpm, peaking at about 2,450, and power rising to about **6 kW** at 4,000;
+   - a BMEP of about **10 bar**, inside the band real petrol engines reach;
+   - a best brake efficiency of about **28.5 %**, about what a small air-cooled single manages (the best car engines reach about 40 %).
+5. **Raise the compression.**
+   - Click the block, and in the inspector press **Edit in Part Studio**.
+   - In the timeline, select **Cylinder and head** and press **Edit sketch**. Click the outline to select it. Its points 5 and 6 are the underside of the head, at y = 148.2 mm. Change both to **146.68**.
+   - Press **Finish sketch**, then **Update the bench (1)** at the top. The block is rebuilt where it stands, its joints are made again at the same points, and the cylinder is measured again: **10.5 : 1**.
+6. **Run the dyno again.** Torque rises about 5 % and brake efficiency about 1.5 points (at 3,000 rpm, from 28.6 % to 30.2 %). That is a little less than the ideal Otto cycle promises, because the smaller, hotter chamber loses more heat.
+
+Try a bigger bore, a longer stroke (move the crank pin in the crankshaft's design, and the piston in its bore), or other valve timing in the cylinder's **Valves and cam** settings.
+
+The model doesn't knock yet, so compression keeps paying here past where it would stop in a real engine. The panel warns above 12.5 : 1.
+
 ## What the numbers mean
 
 | Reading | Meaning |
@@ -176,6 +206,9 @@ Joints work between any two parts you make: a shaft through a bearing block, a c
 | Chamber wall | Temperature of the combustion chamber's inner surface |
 | Petrol evaporating | Share of the fuel that reaches the cylinder as vapour |
 | Exhaust gas | Temperature of the gas leaving through the exhaust valve |
+| BMEP | Brake mean effective pressure: the work at the shaft per cycle ÷ displacement. Naturally aspirated petrol engines reach 8.5–10.5 bar at peak torque. |
+| Brake efficiency | Work at the shaft ÷ heat in the fuel burned. About 25 % for a small air-cooled single, 33 % for a good car engine, 40 % for the best production petrol engines. |
+| BSFC | Brake-specific fuel consumption: grams of fuel per kilowatt-hour at the shaft. Lower is better. |
 
 ## How real is it?
 
@@ -188,5 +221,7 @@ The thermodynamics and the mechanics are checked against textbook answers in the
 - The governor settles where its droop predicts, to within 15 rpm.
 
 - A part you design in the Part Studio weighs what its solid weighs: a mesh bracket swinging on a hinge keeps the period its inertia predicts, to 0.000 %.
+- On the dyno, the power at the shaft plus what friction takes equals the work the gas did on the piston, to 0.54 %.
+- From 6 to 10 : 1, the indicated efficiency rises ×1.17, against ×1.20 for the ideal Otto cycle.
 
-[ADR 0003](adr/0003-joints-and-the-engine.md) describes the models and the shortcuts they take, [ADR 0004](adr/0004-designs-twins-and-the-governor.md) how designs, twins and the governor work, and [ADR 0005](adr/0005-part-studio-mesh-bodies-and-joints.md) how the Part Studio, designed parts and joints work.
+[ADR 0003](adr/0003-joints-and-the-engine.md) describes the models and the shortcuts they take, [ADR 0004](adr/0004-designs-twins-and-the-governor.md) how designs, twins and the governor work, [ADR 0005](adr/0005-part-studio-mesh-bodies-and-joints.md) how the Part Studio, designed parts and joints work, and [ADR 0006](adr/0006-engines-from-your-own-parts-and-the-dyno.md) how a cylinder is made from your own parts and how the dyno measures it.

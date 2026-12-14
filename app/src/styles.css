@@ -284,7 +284,8 @@ table.cyls { width: 100%; border-collapse: collapse; margin: 14px 0 4px; font-si
 table.cyls th, table.cyls td { text-align: left; padding: 4px 6px 4px 0; border-bottom: 1px solid var(--line); font-weight: 500; }
 table.cyls thead th { font-weight: 600; white-space: nowrap; }
 table.cyls tbody th { color: var(--muted); font-weight: 400; }
-.pv-key { display: flex; gap: 14px; font-size: 13px; color: var(--muted); margin-top: 4px; }
+.pv-key { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted); margin-top: 4px; }
+.pv-key span { white-space: nowrap; }
 .design select { width: 100%; }
 .field-label { display: block; font-size: 14px; color: var(--muted); margin: 6px 0 4px; }
 fieldset.layouts { border: 0; padding: 0; margin: 14px 0 6px; display: grid; gap: 4px; }
@@ -388,7 +389,8 @@ input.search {
 .panel-head.sub h3 { margin: 0; }
 .drawer.mine li { display: flex; gap: 2px; }
 .drawer.mine li > button:first-child { flex: 1; }
-.drawer.mine .ghost { min-width: 40px; padding: 0 8px; }
+.drawer.mine .ghost { min-width: 40px; padding: 0 8px; width: auto; flex: none; }
+.drawer.mine li > button:first-child { min-width: 0; }
 .studio-btn { font-weight: 600; }
 @media (max-width: 1100px) {
   .studio-body { grid-template-columns: 230px minmax(0, 1fr) 260px; }
@@ -419,3 +421,24 @@ input.search {
 .joint-motor { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
 .row.tight { margin: 0; gap: 4px; }
 .row.tight button { flex: none; min-height: 34px; }
+
+/* Cylinders made from the player's parts */
+.cyl-draft { border-top: 1px solid var(--line); margin-top: 8px; }
+.cyl-draft .facts { margin-bottom: 8px; }
+.cyl-draft .warn { margin: 6px 0; }
+.cyl-draft .tick { display: flex; align-items: center; gap: 8px; font-size: 14px; margin: 6px 0; }
+.valves { display: grid; gap: 6px; margin: 6px 0 10px; }
+.num { display: grid; grid-template-columns: 1fr 84px 34px; align-items: center; gap: 8px; font-size: 14px; }
+.num > span:first-child { color: var(--muted); }
+.num input { width: 100%; }
+.dyno { border-top: 1px solid var(--line); margin-top: 4px; padding-top: 6px; }
+.dyno .pv canvas { height: 190px; }
+.dyno-table { font-size: 13px; }
+.dyno-table th, .dyno-table td { padding-right: 4px; }
+.dyno-verdict { line-height: 1.45; }
+.panel.own { border-bottom: 1px solid var(--line); }
+.dyno-table abbr { text-decoration: none; }
+.joint-row .toggle { justify-self: start; min-height: 30px; padding: 0 8px; font-size: 14px; }
+.joint-props { display: grid; gap: 6px; }
+.joint-props label { display: grid; grid-template-columns: 90px 1fr auto; align-items: center; gap: 6px; font-size: 14px; }
+.joint-props input[type='number'] { width: 100%; }

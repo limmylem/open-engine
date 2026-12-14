@@ -3,10 +3,12 @@
 A 3D, physics-first engine design sandbox. You start at a flat wooden workbench. A parts cabinet holds the mechanical parts you need to build an engine, including engines nobody has built yet. Nothing is scripted: the physics decides whether your design runs.
 
 - **Plan:** [ROADMAP.md](ROADMAP.md) covers the vision, the physics fidelity contract, 25 build phases, the parts catalog and the validation plan.
-- **Status:** Sprint 4 is built:
-  - the **Part Studio** lets you design any part from sketches, and the kernel weighs the real solid;
-  - **joints** put parts together, rigid, on a hinge or on a slider, and motors drive them.
+- **Status:** Sprint 5 is built: **engines made of your own parts.**
+  - Draw a block, crank, rod and piston in the Part Studio, join them, and the game measures the cylinder from the solids and fires it.
+  - Put a **dyno** on any shaft to read torque, power, BMEP and efficiency against real engines.
+  - Change a part and **update the bench**: lower the head 1.5 mm and the engine goes from 8.5 to 10.5 : 1, with about 5 % more torque.
 - **Earlier sprints:**
+  - Sprint 4: the **Part Studio** to design any part from sketches, weighed from the real solid, and **joints** to put parts together.
   - Sprint 3: design an engine (a single or a twin, any bore, stroke, rod, compression and cam timing), build it on the bench and run it, with or without a governor.
   - Sprint 2: the first buildable engine and the tutorial.
   - Sprint 1: the bench, the parts cabinet, a CAD camera and a validated rigid-body kernel.
@@ -49,6 +51,25 @@ Press **Part Studio** in the top bar. It works like a small Fusion 360: a timeli
 - **Run it.** Revolute and slider joints take a **motor**: a speed in rpm or mm/s, up to a torque or force you set. The inspector shows each joint's angle or travel, speed, motor torque and power.
 - **Ground** fixes a part to the bench where it lies. Parts joined to each other stop colliding with each other.
 - Joints use the same solver as the engine's crankshaft and piston. They are saved with the bench, motors and all.
+
+### An engine from your own parts
+
+- **Set out a single to build on.** On the **Engine** tab, this lays out the Part Studio's engine templates, joined as you would join them:
+  - a finned block with its head, grounded;
+  - a crankshaft with its flywheel, on a revolute in the block's bearings;
+  - a rod on the crank pin and on the wrist pin;
+  - a piston on a slider up the bore.
+
+  The templates are also in the Part Studio to start your own from.
+- **Make a cylinder.** Select a piston and press **Make a cylinder…**.
+  - The game finds the crank train from your joints: slider, wrist pin, crank pin, main bearing.
+  - It measures from the solids: the bore from the piston; the head by looking up the bore; the chamber's volume by subtracting every solid from the bore with manifold.
+  - You see the stroke, swept volume and compression ratio before you commit, and can edit the valve timing in the usual degrees.
+  - Anything that won't work is refused with a reason: an open chamber, a loose bore, a crown that would hit the head.
+- **Hold to start**, then use throttle, choke, ignition and a brake load. A pressure–volume loop is drawn from the running cylinder.
+- **Dyno.** It sweeps eight speeds at full throttle and gives torque, power, BMEP, brake efficiency and BSFC per point. These are set against the band naturally aspirated petrol engines reach (8.5–10.5 bar BMEP), with efficiency marks for a small single, a good car engine and the best production engines.
+- **Change it.** Edit a part's design and press **Update the bench**. Every copy is rebuilt where it lies, rejoined at the same points, and its cylinder is measured again. On the template single, raising compression from 8.5 to 10.5 : 1 gives about 5 % more torque, and at 3,000 rpm brake efficiency rises from 28.6 % to 30.2 %.
+- **Joint settings.** Each revolute and slider has friction, damping and (for sliders) travel stops, in the inspector.
 
 ### Design an engine
 
@@ -135,7 +156,7 @@ cd app && npm ci && npm run dev
 | `cargo test --manifest-path kernel/Cargo.toml` | Unit tests: units, mass properties, free fall, resting contact, joints, gas properties, design limits, firing intervals, building the engine kit, starting it, failing to start it cold without the choke, every twin layout running, and the governor holding speed under load |
 | `cargo run --release --manifest-path kernel/Cargo.toml -p fo-validate` | The validation scenarios against analytic answers, plus a performance canary. It writes `validation/report.md` and fails on any miss. |
 | `cd app && npm run build && npm run typecheck` | The app builds and type-checks |
-| `cd app && npm run preview` then `npm run test:e2e` | A browser smoke test: the kit settles on the bench, a dropped ball lands, the hand tool moves a part, the engine builds and starts, a V-twin is designed, built and runs on both cylinders, a Part Studio flywheel weighs what it should and a motorised joint brings it to 300 rpm, the phone layout fits, and nothing logs errors |
+| `cd app && npm run preview` then `npm run test:e2e` | A browser smoke test: the kit settles on the bench, a dropped ball lands, the hand tool moves a part, the engine builds and starts, a V-twin is designed, built and runs on both cylinders, a Part Studio flywheel weighs what it should and a motorised joint brings it to 300 rpm, and the phone layout fits. Then the Part Studio single is set out, made into a cylinder from its solids, started, put on the dyno (BMEP in band), and rebuilt at 10.5 : 1, which must give 2–10 % more torque and better efficiency. Nothing may log errors. |
 | `cd app && npm run test:visual` | Screenshots of the bench, the engine and a V-twin against committed baselines (fails if more than 2 % of pixels differ) |
 
 ### Validation results
@@ -150,14 +171,17 @@ cd app && npm ci && npm run dev
 | Ball bounce, e = 0.3 | 17.9 mm against 18.0 mm theory |
 | Bar pendulum on a hinge, 5° and 90° | period matches the elliptic-integral answer to 0.000 %, no energy drift |
 | Block on a frictionless slider down a 30° incline | +0.1 % travel, no drift off the axis |
-| Crank train at 3,000 rpm | piston within 0.004 mm of slider-crank kinematics |
+| Crank train at 3,000 rpm | piston within 0.0023 mm of slider-crank kinematics, speed held to 0.15 % |
 | Flywheel spin-up and coast-down | spin-up and stop time match theory to 0.01 % |
 | Sealed cylinder, motored | p·V^γ held to 0.002 % |
 | Air-standard Otto cycle in the running crank train | efficiency 57.4 % against 57.5 % theory |
-| The bench single, full throttle, 14 N·m | 4,171 rpm, 6.1 kW, IMEP 10.3 bar, indicated efficiency 33 %, volumetric efficiency 80 %, every cycle fired |
-| Twins at full throttle, 28 N·m: inline 360°, inline 180°, V 90°, flat | fire 359/361°, 180/540°, 270/450° and 360/360° apart, against 360/360°, 180/540°, 270/450° and 360/360° from the crank |
-| The bench single on its governor, set to 3,600 rpm | 3,653 ± 44 rpm unloaded; 3,425 ± 3 rpm under 10 N·m, where its 8 % droop predicts 3,439 |
+| The bench single, full throttle, 14 N·m | 4,222 rpm, 6.2 kW, IMEP 10.3 bar, indicated efficiency 33 %, volumetric efficiency 80 %, every cycle fired |
+| Twins at full throttle, 28 N·m: inline 360°, inline 180°, V 90°, flat | fire 360/360°, 181/539°, 270/450° and 360/360° apart, against 360/360°, 180/540°, 270/450° and 360/360° from the crank |
+| The bench single on its governor, set to 3,600 rpm | 3,651 ± 44 rpm unloaded; 3,428 ± 3 rpm under 10 N·m, where its 8 % droop predicts 3,441 |
 | A 445 cc big single (90 × 70 mm), 37 N·m | IMEP 11.3 bar, indicated efficiency 34 %, volumetric efficiency 85 % |
 | An oversquare 80 × 40 mm single at 10.5 : 1, spark 28° | IMEP 9.8 bar, indicated efficiency 32 %, volumetric efficiency 78 % |
 | An L-shaped bracket built as a triangle mesh, swinging on a hinge | period 0.87895 s against 0.87895 s from its mesh inertia (−0.000 %); its principal axes are found tilted 14.6° |
+| The bench single's parts on a player's own joints, cylinder found from them | 8.50 : 1 and 54.0 mm stroke found; speed, IMEP and efficiency within 0.7 % of the kit engine's |
+| Dyno on the bench single at 2,000, 3,000 and 4,000 rpm, full throttle | brake power + friction = gas work to 0.54 %; BMEP 10.4, 10.3 and 9.2 bar (real engines: 8.5–10.5); brake efficiency 29–30 % |
+| The bench single at 6, 8.5 and 10 : 1 | indicated efficiency 29.5, 33.2 and 34.6 %: ×1.174 from 6 to 10 : 1, against ×1.200 for the ideal Otto cycle, as heat loss predicts |
 | Performance canary, 12 parts settling | 25,000–45,000 substeps/s (12–22× real time) depending on the machine; about 110,000 once they come to rest |

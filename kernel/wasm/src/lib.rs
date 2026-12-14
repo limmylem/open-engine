@@ -4,7 +4,7 @@
 //! results read straight out of linear memory as Float64Array views.
 
 use fo_mech::assembly::{p0, Assembly, Part, Slot, CODES, ERR_NO_SUCH_PART, TANK_KG};
-use fo_mech::{bench, make_cylinder, train, Breathing, Cylinder, Design, Engine, Grab, JointKind, Layout, MeshInfo, Motor, PartShape, Rotation, Surface, Vector, World};
+use fo_mech::{bench, dyno_point, make_cylinder, train, Breathing, Cylinder, Design, Engine, Grab, JointKind, Layout, MeshInfo, Motor, PartShape, Rotation, Surface, Vector, World};
 use fo_mech::fo_thermo::{Settings, ValveSpec};
 use std::f64::consts::PI;
 
@@ -23,6 +23,8 @@ struct State {
 }
 
 static mut STATE: Option<State> = None;
+/// The message of the panic that stopped the kernel, kept for the app to show.
+static mut PANIC: String = String::new();
 
 fn st() -> &'static mut State {
     // SAFETY: WebAssembly runs this module on a single thread; references never outlive a call.
@@ -41,10 +43,27 @@ pub extern "C" fn fo_version() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn fo_init(h: f64) {
+    std::panic::set_hook(Box::new(|info| {
+        // SAFETY: single-threaded; the app reads it only after the trap.
+        unsafe { *std::ptr::addr_of_mut!(PANIC) = info.to_string() }
+    }));
     let s = State { world: World::with_bench(h), snap: Vec::with_capacity(1024), scratch: [0.0; 16], out: Vec::with_capacity(2048), inp: Vec::new(), user_joints: Vec::new(), user_cyls: Vec::new(), asm: None };
     unsafe {
         *std::ptr::addr_of_mut!(STATE) = Some(s);
     }
+}
+
+/// The last panic's message as UTF-8 bytes (length from `fo_panic_len`), or empty.
+#[no_mangle]
+pub extern "C" fn fo_panic() -> *const u8 {
+    // SAFETY: single-threaded, see `fo_init`.
+    unsafe { (&(*std::ptr::addr_of!(PANIC))).as_ptr() }
+}
+
+#[no_mangle]
+pub extern "C" fn fo_panic_len() -> u32 {
+    // SAFETY: single-threaded, see `fo_init`.
+    unsafe { (&(*std::ptr::addr_of!(PANIC))).len() as u32 }
 }
 
 /// Bench geometry as the kernel knows it, so the renderer draws exactly what collides.
@@ -327,6 +346,58 @@ pub extern "C" fn fo_joint_remove(id: u32) -> u32 {
     }
     s.user_joints.retain(|&j| j != id);
     s.world.remove_joint(id) as u32
+}
+
+/// A joint's settings as they are: [friction (N·m or N), load-dependent friction (m or
+/// ratio), damping, brake, travel low, travel high (NaN = no limit), motor speed, motor max,
+/// one-way (0/1), then where it is fixed in each body as the kernel holds it: anchor a xyz,
+/// axis a xyz, anchor b xyz, axis b xyz (each body's own frame; world for the workshop)].
+/// Empty if the player has no such joint.
+#[no_mangle]
+pub extern "C" fn fo_joint_info(id: u32) -> *const f64 {
+    let s = st();
+    let Some(j) = s.user_joints.contains(&id).then(|| s.world.joint(id)).flatten() else { return put(&[]) };
+    let (lo, hi) = j.limits.map_or((f64::NAN, f64::NAN), |(a, b)| (if a.is_finite() { a } else { f64::NAN }, if b.is_finite() { b } else { f64::NAN }));
+    let m = j.motor;
+    put(&[
+        j.friction,
+        j.friction_load,
+        j.damping,
+        j.brake,
+        lo,
+        hi,
+        m.map_or(0.0, |m| m.speed),
+        m.map_or(0.0, |m| m.max),
+        m.map_or(0.0, |m| m.one_way as u8 as f64),
+        j.la.x,
+        j.la.y,
+        j.la.z,
+        j.axa.x,
+        j.axa.y,
+        j.axa.z,
+        j.lb.x,
+        j.lb.y,
+        j.lb.z,
+        j.axb.x,
+        j.axb.y,
+        j.axb.z,
+    ])
+}
+
+/// One dynamometer point on a revolute joint of the player's (see `fo_mech::dyno_point`):
+/// hold `rpm` for `settle` s, then measure over `revs` turns. [rpm, torque N·m, power W,
+/// fuel kg/s, air kg/s, indicated W, cycles, fired, seconds, friction W], or empty. The world runs for
+/// the whole test before this returns.
+#[no_mangle]
+pub extern "C" fn fo_dyno_point(joint: u32, rpm: f64, settle: f64, revs: f64) -> *const f64 {
+    let s = st();
+    if !s.user_joints.contains(&joint) || !rpm.is_finite() || !settle.is_finite() || !revs.is_finite() {
+        return put(&[]);
+    }
+    match dyno_point(&mut s.world, joint, rpm.clamp(-20000.0, 20000.0), settle.clamp(0.0, 5.0), revs.clamp(0.5, 200.0)) {
+        Some(p) => put(&[p.rpm, p.torque, p.power, p.fuel, p.air, p.indicated, p.cycles as f64, p.fired as f64, p.time, p.friction]),
+        None => put(&[]),
+    }
 }
 
 /// Joint settings: 0 motor speed (rad/s or m/s), 1 motor's largest torque or force (0 = no
@@ -751,17 +822,17 @@ pub extern "C" fn fo_cyl_breathing(bore: f64, stroke: f64) -> *const f64 {
     ])
 }
 
-/// Make a cylinder from the input buffer (`fo_in`): [piston body, crown xyz (world, now),
-/// gap to the head (m), gas volume now (m³, 0 = bore area × gap), bore, friction (0/1),
-/// intake d, lift, opens, closes, exhaust d, lift, opens, closes, throttle bore, rev limit
-/// rpm, fuel kg, wall K]. Returns the engine id, or minus a problem code
+/// Make a cylinder from the input buffer (`fo_in`): [piston body, crown centre xyz (the
+/// piston's own frame), head point xyz (world), chamber m³ (beyond bore area × crown-to-head),
+/// bore, friction (0/1), intake d, lift, opens, closes, exhaust d, lift, opens, closes,
+/// throttle bore, rev limit rpm, fuel kg, wall K] (see `fo_mech::Cylinder`). Returns the engine id, or minus a problem code
 /// (`CylinderProblem::code`). On success `fo_out` holds [stroke, swept, clearance,
 /// compression ratio, starting cycle °].
 #[no_mangle]
 pub extern "C" fn fo_cyl_add() -> i32 {
     let s = st();
     let v = std::mem::take(&mut s.inp);
-    if v.len() < 20 || v.iter().any(|x| !x.is_finite()) {
+    if v.len() < 22 || v.iter().any(|x| !x.is_finite()) {
         s.inp = v;
         return -21;
     }
@@ -769,19 +840,19 @@ pub extern "C" fn fo_cyl_add() -> i32 {
     let c = Cylinder {
         piston: v[0] as u32,
         crown: Vector::new(v[1], v[2], v[3]),
-        gap: v[4],
-        volume: v[5],
-        bore: v[6],
-        friction: v[7] != 0.0,
-        breathing: Breathing { intake: valve(8), exhaust: valve(12), throttle_d: v[16].max(0.001), rev_limit: v[17].max(0.0) },
+        head: Vector::new(v[4], v[5], v[6]),
+        chamber: v[7],
+        bore: v[8],
+        friction: v[9] != 0.0,
+        breathing: Breathing { intake: valve(10), exhaust: valve(14), throttle_d: v[18].max(0.001), rev_limit: v[19].max(0.0) },
     };
-    let settings = Settings { wall_t: v[19].clamp(200.0, 600.0), throttle: 0.3, ..Settings::default() };
+    let settings = Settings { wall_t: v[21].clamp(200.0, 600.0), throttle: 0.3, ..Settings::default() };
     let r = make_cylinder(&mut s.world, &c, settings);
     s.inp = v;
     match r {
         Ok(m) => {
             if let Some(e) = s.world.engine_mut(m.engine) {
-                e.gas.tank = s.inp[18].clamp(0.0, TANK_KG);
+                e.gas.tank = s.inp[20].clamp(0.0, TANK_KG);
             }
             s.user_cyls.push((m.engine, m.swept, m.clearance));
             s.out.clear();

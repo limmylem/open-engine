@@ -11,8 +11,9 @@ import { extent, kernelCode, kernelDensity, kernelParams, kitExtent, kitSpec, ma
 import type { Bench3D, SnapHint, Tool } from './scene/bench3d';
 import type { CamState } from './scene/camera';
 import { disposeObject, partMesh } from './scene/parts';
-import { compile, setMass, sizeOf } from './studio/library';
-import type { PartDesign } from './studio/model';
+import { compile, compiledOf, designKey, setMass, sizeOf } from './studio/library';
+import { CYL_PROBLEMS, decodeProbe, fromBreath, measureCylinder, toBreath, type Breath, type Measured, type Probe, type Solid } from './engine/player';
+import { BLOCK_BASE, CRANK_THROW, fromTemplate, PISTON_CROWN, ROD_LENGTH, type PartDesign } from './studio/model';
 
 export interface PartRec {
   uid: number;
@@ -72,6 +73,13 @@ export interface State {
   /** Joint tool: origins picked so far, then the joint being set up. */
   jointPicks: JointPick[];
   jointDraft: JointDraft | null;
+  /** Cylinders the player made from their own parts, and one being drafted. */
+  cyls: CylRec[];
+  cylDraft: CylDraft | null;
+  /** The player's starter is turning their crank. */
+  cranking: boolean;
+  /** Brake loads on main bearings, N·m by joint id. */
+  loads: Record<number, number>;
 }
 
 type V3 = [number, number, number];
@@ -92,6 +100,18 @@ export interface JointRec {
   axa: V3;
   /** Drive: rpm (revolute) or mm/s (slider), up to `max` N·m or N. */
   motor: { on: boolean; speed: number; max: number };
+  /** Friction, damping and slider travel the player set (else the kernel's defaults). */
+  props?: JointProps;
+}
+
+export interface JointProps {
+  /** N·m (revolute) or N (slider). */
+  friction?: number;
+  /** N·m per rad/s, or N per m/s. */
+  damping?: number;
+  /** Slider travel from where it was made, m (null: no stop). */
+  lo?: number | null;
+  hi?: number | null;
 }
 
 export interface JointPick {
@@ -143,6 +163,10 @@ export const useStore = create<State>(() => ({
   joints: [],
   jointPicks: [],
   jointDraft: null,
+  cyls: [],
+  cylDraft: null,
+  cranking: false,
+  loads: {},
 }));
 
 const set = useStore.setState;
@@ -207,6 +231,8 @@ export async function designSpec(d: PartDesign): Promise<PartSpec> {
 async function spawn(uid: number, spec: PartSpec, pose: Pose, vel?: [number, number, number, number, number, number]) {
   const { id, mass } = await body(spec, pose, vel);
   if (!id) throw new Error('The kernel rejected this part.');
+  // A new body is in no group yet, even under a uid that was (a part rebuilt in place).
+  groups.delete(uid);
   view.addPart(uid, id, spec);
   view.setPose(uid, pose.p, pose.q);
   const rec: PartRec = { uid, kid: id, spec, mass };
@@ -216,6 +242,8 @@ async function spawn(uid: number, spec: PartSpec, pose: Pose, vel?: [number, num
 
 function despawn(uids: number[]): Item[] {
   const recs = get().parts.filter((p) => uids.includes(p.uid));
+  for (const c of get().cyls) if ([c.piston, ...c.parts].some((u) => uids.includes(u))) void removeCylinder(c.id);
+  if (get().cylDraft && uids.includes(get().cylDraft!.piston)) set({ cylDraft: null });
   const items = recs.map((r) => ({ uid: r.uid, spec: r.spec, pose: poseOf(r.kid) ?? { p: [0, 1, 0], q: [0, 0, 0, 1] } }));
   kernel.remove(recs.map((r) => r.kid));
   recs.forEach((r) => view.removePart(r.uid));
@@ -227,6 +255,24 @@ function despawn(uids: number[]): Item[] {
   }
   if (get().jointDraft || get().jointPicks.length) cancelJoint();
   return items;
+}
+
+/** Put a Part Studio design on the bench with its design frame (metres) at `at` in the world.
+ *  Returns its uid and its body's pose. */
+export async function placeDesignAt(d: PartDesign, at: THREE.Matrix4): Promise<{ uid: number; pose: Pose } | null> {
+  const spec = await designSpec(d);
+  const c = await compile(d);
+  if (!c.frame) {
+    const m = await kernel.meshMass(c.verts, c.tris, materialByKey(d.material).density);
+    if (m) setMass(c, m);
+  }
+  if (!c.frame) return null;
+  const body = at.clone().multiply(new THREE.Matrix4().compose(c.frame.com, c.frame.q, new THREE.Vector3(1, 1, 1)));
+  const p = new THREE.Vector3(), q = new THREE.Quaternion();
+  body.decompose(p, q, new THREE.Vector3());
+  const pose: Pose = { p: v3(p), q: [q.x, q.y, q.z, q.w] };
+  const uid = await addPart(spec, pose);
+  return uid == null ? null : { uid, pose };
 }
 
 export async function addPart(spec: PartSpec, pose?: Pose): Promise<number | null> {
@@ -259,7 +305,7 @@ export function clearBench() {
     // The engine comes apart with everything else; this cannot be undone.
     kernel.clear();
     get().parts.forEach((p) => view.removePart(p.uid));
-    set({ parts: [], selected: null, past: [], future: [], note: null, joints: [] });
+    set({ parts: [], selected: null, past: [], future: [], note: null, joints: [], cyls: [], cylDraft: null, cranking: false });
     return;
   }
   removeParts(get().parts.map((p) => p.uid));
@@ -489,6 +535,7 @@ export async function makeJoint(): Promise<number | null> {
   const local = toLocal(a?.kid ?? 0, p, axis);
   const rec: JointRec = { id, kind: d.kind, a: a?.uid ?? 0, b: b.uid, la: local.p, axa: local.axis, motor: { on: false, speed: d.kind === 2 ? 50 : 300, max: d.kind === 2 ? 50 : 5 } };
   set((s) => ({ joints: [...s.joints, rec], note: `${JOINT_NAMES[d.kind]} joint: ${partName2(rec.b)} to ${partName2(rec.a)}.` }));
+  await syncJoint(id);
   regroup();
   setTool('hand');
   select(b.uid);
@@ -503,21 +550,60 @@ function toLocal(kid: number, p: THREE.Vector3, axis: THREE.Vector3): { p: V3; a
   return { p: v3(p.clone().sub(f.p).applyQuaternion(inv)), axis: v3(axis.clone().applyQuaternion(inv)) };
 }
 
+/** Where a joint is fixed in each of its bodies, as the kernel holds it. */
+interface JointFrame { la: V3; axa: V3; lb: V3; axb: V3 }
+
+async function jointFrame(id: number): Promise<JointFrame | null> {
+  const v = await kernel.list('fo_joint_info', id);
+  if (v.length < 21) return null;
+  return { la: [v[9], v[10], v[11]], axa: [v[12], v[13], v[14]], lb: [v[15], v[16], v[17]], axb: [v[18], v[19], v[20]] };
+}
+
+/**
+ * Keep a joint's record of its anchor in part a as the kernel made it, from where the bodies
+ * really were, not where the app last drew them: a joint made again from the record (on load,
+ * or when a part is rebuilt) then sits exactly where it was.
+ */
+async function syncJoint(id: number) {
+  const f = await jointFrame(id);
+  if (f) set((s) => ({ joints: s.joints.map((j) => (j.id === id ? { ...j, la: f.la, axa: f.axa } : j)) }));
+}
+
 /** Fix the selected part to the bench where it is. */
-export async function groundSelected() {
-  const r = partOf(get().selected);
+export const groundSelected = () => groundPart(get().selected);
+
+export async function groundPart(uid: number | null) {
+  const r = partOf(uid);
   if (!r || !jointable(r.uid)) return;
   const at = poseOf(r.kid);
   if (!at) return;
   const id = (await kernel.call('fo_joint_add', 0, 0, r.kid, ...at.p, 0, 1, 0)) as number;
   if (!id) return;
   set((s) => ({ joints: [...s.joints, { id, kind: 0, a: 0, b: r.uid, la: at.p, axa: [0, 1, 0], motor: { on: false, speed: 0, max: 0 } }] }));
+  await syncJoint(id);
 }
 
 export async function removeJoint(id: number) {
+  // A cylinder whose train it was stops being one.
+  for (const c of get().cyls) if (Object.values(c.joints).includes(id)) await removeCylinder(c.id);
   await kernel.call('fo_joint_remove', id);
   set((s) => ({ joints: s.joints.filter((j) => j.id !== id) }));
   regroup();
+}
+
+/** A joint's friction, damping and (slider) travel stops. */
+export function setJointProps(id: number, patch: JointProps) {
+  const j = get().joints.find((x) => x.id === id);
+  if (!j) return;
+  applyJointProps(id, patch);
+  set((s) => ({ joints: s.joints.map((x) => (x.id === id ? { ...x, props: { ...x.props, ...patch } } : x)) }));
+}
+
+function applyJointProps(id: number, p: JointProps) {
+  if (p.friction != null) void kernel.call('fo_joint_set', id, 3, Math.max(0, p.friction));
+  if (p.damping != null) void kernel.call('fo_joint_set', id, 4, Math.max(0, p.damping));
+  if (p.lo !== undefined) void kernel.call('fo_joint_set', id, 6, p.lo ?? NaN);
+  if (p.hi !== undefined) void kernel.call('fo_joint_set', id, 7, p.hi ?? NaN);
 }
 
 /** Drive a joint: rpm for a revolute joint, mm/s for a slider, up to max N·m or N. */
@@ -530,6 +616,425 @@ export function setMotor(id: number, motor: JointRec['motor']) {
   void kernel.call('fo_joint_set', id, 0, speed);
   set((s) => ({ joints: s.joints.map((x) => (x.id === id ? { ...x, motor } : x)) }));
 }
+
+// ---------- cylinders made from the player's own parts ----------
+
+/** A cylinder's driver controls. */
+export interface CylCtl {
+  throttle: number;
+  afr: number;
+  advance: number;
+  ignition: boolean;
+  choke: boolean;
+}
+
+export const CYL_CTL: CylCtl = { throttle: 0.3, afr: 13, advance: 20, ignition: true, choke: false };
+
+export interface CylRec {
+  /** The kernel's engine id. */
+  id: number;
+  piston: number;
+  /** The rod and the crank, then the parts that close the chamber. */
+  parts: number[];
+  housing: number[];
+  /** The train's joints (kernel ids). */
+  joints: { slide: number; wrist: number; pin: number; main: number };
+  /** `fo_cyl_add`'s input after the piston: kept to save the cylinder and make it again. */
+  input: number[];
+  made: { stroke: number; swept: number; clearance: number; cr: number; phase: number };
+  ctl: CylCtl;
+  /** How it was measured, for the inspector. */
+  bore: number;
+  rodLen: number;
+  offset: number;
+}
+
+export interface CylDraft {
+  piston: number;
+  busy: boolean;
+  problem: string | null;
+  probe: Probe | null;
+  m: Measured | null;
+  /** The crown centre in the piston's own frame. */
+  crownLocal: V3 | null;
+  breath: Breath | null;
+  friction: boolean;
+  /** Chamber wall temperature to start from, °C. */
+  wallC: number;
+}
+
+/** A Part Studio part's solid where its body lies now. */
+function solidOf(r: PartRec): Solid | null {
+  const c = r.spec.design ? compiledOf(r.spec.design) : undefined;
+  const st = kernel.snap.bodies.get(r.kid);
+  if (!c?.frame || !st) return null;
+  const body = new THREE.Matrix4().compose(new THREE.Vector3(...st.p), new THREE.Quaternion(...st.q), new THREE.Vector3(1, 1, 1));
+  const design = new THREE.Matrix4().compose(c.frame.com, c.frame.q, new THREE.Vector3(1, 1, 1)).invert();
+  return { uid: r.uid, name: r.spec.name, verts: c.verts, tris: c.tris, toWorld: body.multiply(design) };
+}
+
+/** Parts held still: rigidly joined to the bench, directly or through other such parts. */
+export function fixedParts(): Set<number> {
+  const fixed = new Set<number>([0]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const j of get().joints) {
+      if (j.kind !== 0) continue;
+      for (const [x, y] of [[j.a, j.b], [j.b, j.a]]) {
+        if (fixed.has(x) && !fixed.has(y)) {
+          fixed.add(y);
+          grew = true;
+        }
+      }
+    }
+  }
+  fixed.delete(0);
+  return fixed;
+}
+
+const kidToUid = (kid: number) => get().parts.find((p) => p.kid === kid)?.uid ?? 0;
+
+/** Can this part be a piston? It needs to be a Part Studio part on a slider. */
+export function pistonCandidate(uid: number): boolean {
+  const r = partOf(uid);
+  return !!r?.spec.design && get().joints.some((j) => j.kind === 2 && j.b === uid) && !get().cyls.some((c) => c.piston === uid);
+}
+
+/** Wait (a little) for a snapshot that has all these bodies in it. */
+async function snapWith(kids: number[]) {
+  for (let i = 0; i < 100 && !kids.every((k) => kernel.snap.bodies.has(k)); i++) await new Promise((r) => setTimeout(r, 20));
+}
+
+/** Find the crank train behind a piston and measure its cylinder from the solids. */
+export async function draftCylinder(uid: number) {
+  const r = partOf(uid);
+  if (!r) return;
+  const base: CylDraft = { piston: uid, busy: true, problem: null, probe: null, m: null, crownLocal: null, breath: null, friction: true, wallC: 120 };
+  set({ cylDraft: base });
+  const fail = (problem: string) => set({ cylDraft: { ...base, busy: false, problem } });
+  if (!r.spec.design) return fail('The piston must be a Part Studio part, so its shape can be measured.');
+  const probe = decodeProbe(await kernel.list('fo_cyl_probe', r.kid));
+  if (typeof probe === 'number') return fail(CYL_PROBLEMS[probe] ?? `The kernel can’t use this train (problem ${probe}).`);
+  // Every solid as one snapshot has it, so they agree with each other (parts just made may
+  // not be in one yet).
+  await snapWith(get().parts.filter((p) => p.spec.design).map((p) => p.kid));
+  const moving = new Set([r.kid, probe.rod, probe.crank]);
+  const piston = solidOf(r);
+  const st = kernel.snap.bodies.get(r.kid);
+  if (!piston || !st) return fail('The piston has not been built yet: try again in a moment.');
+  const others = get().parts.filter((p) => p.spec.design && !moving.has(p.kid)).map(solidOf).filter((x): x is Solid => !!x);
+  let m: Measured | string;
+  try {
+    m = await measureCylinder(piston, others, probe);
+  } catch (e) {
+    m = `The chamber could not be measured: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  if (get().cylDraft?.piston !== uid) return;
+  if (typeof m === 'string') return set({ cylDraft: { ...base, busy: false, probe, problem: m } });
+  const fixed = fixedParts();
+  const loose = m.heads.filter((h) => !fixed.has(h));
+  if (loose.length) {
+    const names = loose.map((h) => partOf(h)?.spec.name ?? 'a part').join(', ');
+    return set({ cylDraft: { ...base, busy: false, probe, m, problem: `The head (${names}) must be held still: ground it, or join it rigidly to something grounded.` } });
+  }
+  const q = new THREE.Quaternion(...st.q).invert();
+  const crownLocal = v3(m.crown.clone().sub(new THREE.Vector3(...st.p)).applyQuaternion(q));
+  const breath = toBreath(await kernel.list('fo_cyl_breathing', m.bore, probe.stroke));
+  set({ cylDraft: { ...base, busy: false, probe, m, crownLocal, breath } });
+}
+
+export function editCylDraft(patch: Partial<CylDraft>) {
+  const d = get().cylDraft;
+  if (d) set({ cylDraft: { ...d, ...patch } });
+}
+
+export const cancelCylDraft = () => set({ cylDraft: null });
+
+/** The draft's compression ratio, from its measurements (the kernel works it out again when it makes it). */
+export function draftFigures(d: CylDraft): { swept: number; clearance: number; cr: number } | null {
+  if (!d.m || !d.probe) return null;
+  const area = Math.PI * (d.m.bore / 2) ** 2;
+  const swept = area * d.probe.stroke;
+  const clearance = d.m.volume - area * d.probe.toTdc;
+  return { swept, clearance, cr: (swept + clearance) / clearance };
+}
+
+/** Make the drafted cylinder: the kernel takes the piston, the train and the gas from here. */
+export async function makeCylinder(): Promise<number | null> {
+  const d = get().cylDraft;
+  const r = partOf(d?.piston ?? null);
+  if (!d || !r || !d.m || !d.probe || !d.crownLocal || !d.breath) return null;
+  const input = [...d.crownLocal, ...v3(d.m.head), d.m.chamber, d.m.bore, d.friction ? 1 : 0, ...fromBreath(d.breath), 2.0, d.wallC + 273.15];
+  return addCylinder(r, input, d.probe, d.m.housing, CYL_CTL, d.m.bore);
+}
+
+async function addCylinder(r: PartRec, input: number[], probe: Probe, housing: number[], ctl: CylCtl, bore: number): Promise<number | null> {
+  const res = await kernel.cylAdd([r.kid, ...input]);
+  if (!(res[0] > 0)) {
+    const code = -res[0];
+    if (get().cylDraft) editCylDraft({ problem: CYL_PROBLEMS[code] ?? `The kernel refused this cylinder (problem ${code}).` });
+    return null;
+  }
+  const id = res[0];
+  const rec: CylRec = {
+    id, piston: r.uid, parts: [kidToUid(probe.rod), kidToUid(probe.crank)].filter(Boolean), housing,
+    joints: { slide: probe.slide, wrist: probe.wrist, pin: probe.pin, main: probe.main },
+    input, made: { stroke: res[1], swept: res[2], clearance: res[3], cr: res[4], phase: res[5] }, ctl: { ...ctl },
+    bore, rodLen: probe.rodLen, offset: probe.offset,
+  };
+  set((s) => ({ cyls: [...s.cyls, rec], cylDraft: null }));
+  applyCylCtl(rec, ctl);
+  // A motor left on the main bearing would hold the engine to its speed.
+  const main = get().joints.find((j) => j.id === probe.main);
+  if (main?.motor.on) setMotor(main.id, { ...main.motor, on: false });
+  regroup();
+  set({ note: `Cylinder made: ${cylLine(rec)}.` });
+  return id;
+}
+
+function applyCylCtl(c: CylRec, ctl: Partial<CylCtl>) {
+  const k: [keyof CylCtl, number][] = [['throttle', 0], ['afr', 1], ['advance', 2], ['ignition', 3], ['choke', 4]];
+  for (const [name, key] of k) if (ctl[name] !== undefined) void kernel.call('fo_cyl_set', c.id, key, Number(ctl[name]));
+}
+
+/** Change the controls of every cylinder on one crank (they share the throttle and the key). */
+export function setCylCtl(main: number, patch: Partial<CylCtl>) {
+  const mine = get().cyls.filter((c) => c.joints.main === main);
+  mine.forEach((c) => applyCylCtl(c, patch));
+  set((s) => ({ cyls: s.cyls.map((c) => (c.joints.main === main ? { ...c, ctl: { ...c.ctl, ...patch } } : c)) }));
+}
+
+export async function removeCylinder(id: number) {
+  if (!get().cyls.some((c) => c.id === id)) return;
+  set((s) => ({ cyls: s.cyls.filter((c) => c.id !== id) }));
+  await kernel.call('fo_cyl_remove', id);
+  regroup();
+}
+
+/** Put fuel in every cylinder on a crank (they each draw from their own float bowl). */
+export function refuelCyls(main: number) {
+  for (const c of get().cyls) if (c.joints.main === main) void kernel.call('fo_cyl_set', c.id, 7, 2.0);
+}
+
+/** The starter: the main bearing's motor turns the crank forward at 400 rpm through a
+ *  one-way clutch, with torque for the engine's size; let go and the joint's own motor returns. */
+export function crankCyls(on: boolean) {
+  const mains = [...new Set(get().cyls.map((c) => c.joints.main))];
+  if (!mains.length || on === get().cranking) return;
+  set({ cranking: on });
+  for (const main of mains) {
+    const swept = get().cyls.filter((c) => c.joints.main === main).reduce((a, c) => a + c.made.swept, 0);
+    if (on) {
+      // The torque first: until a joint has a motor, the kernel keeps nothing else for it.
+      void kernel.call('fo_joint_set', main, 1, Math.min(400, Math.max(5, (40 * swept) / 196e-6)));
+      void kernel.call('fo_joint_set', main, 2, 1);
+      void kernel.call('fo_joint_set', main, 0, (400 * Math.PI) / 30);
+    } else {
+      void kernel.call('fo_joint_set', main, 2, 0);
+      const j = get().joints.find((x) => x.id === main);
+      if (j) setMotor(main, j.motor);
+      else void kernel.call('fo_joint_set', main, 1, 0);
+    }
+  }
+}
+
+/** A steady load on a crank: a brake's torque on its main bearing, N·m. */
+export function setCrankLoad(main: number, nm: number) {
+  void kernel.call('fo_joint_set', main, 5, Math.max(0, nm));
+  set((s) => ({ loads: { ...s.loads, [main]: Math.max(0, nm) } }));
+}
+
+
+/** Join two placed parts (a null: the bench) at a world point and axis, recording the joint
+ *  in a's frame from the pose it was placed at (the snapshot may not show it yet). */
+async function joinAt(kind: JointKind, a: { uid: number; pose: Pose } | null, b: { uid: number }, p: THREE.Vector3, axis: THREE.Vector3): Promise<number> {
+  const ra = a ? partOf(a.uid) : null, rb = partOf(b.uid);
+  if (!rb || (a && !ra)) return 0;
+  const id = (await kernel.call('fo_joint_add', kind, ra?.kid ?? 0, rb.kid, p.x, p.y, p.z, axis.x, axis.y, axis.z)) as number;
+  if (!id) return 0;
+  let la = v3(p), axa = v3(axis);
+  if (a) {
+    const inv = new THREE.Quaternion(...a.pose.q).invert();
+    la = v3(p.clone().sub(vec(a.pose.p)).applyQuaternion(inv));
+    axa = v3(axis.clone().applyQuaternion(inv));
+  }
+  const motor = { on: false, speed: kind === 2 ? 50 : 300, max: kind === 2 ? 50 : 5 };
+  set((s) => ({ joints: [...s.joints, { id, kind, a: a?.uid ?? 0, b: b.uid, la, axa, motor }] }));
+  await syncJoint(id);
+  return id;
+}
+
+/** Keep designs in My parts (once each), so the player can open and change them. */
+function keepDesigns(ds: PartDesign[]) {
+  const have = new Set(get().myParts.map(designKey));
+  const add = ds.filter((d) => !have.has(designKey(d)));
+  if (add.length) set((s) => ({ myParts: [...s.myParts, ...add] }));
+}
+
+/**
+ * Set out a single built from the Part Studio's engine templates (block, crankshaft, rod,
+ * piston), each in place and joined as a player would join them: the block grounded, the
+ * crank on a revolute in its bearings, the rod on the crank pin and the wrist pin, and the
+ * piston on a slider up the bore. The crank stands `theta` degrees past top dead centre.
+ */
+export async function layOutSingle(theta = 60): Promise<{ block: number; crank: number; rod: number; piston: number } | null> {
+  const was = get().paused;
+  setRun(true);
+  try {
+    const spot = view.dropPoint(0.2);
+    const O = new THREE.Vector3(spot.x, spot.y - BLOCK_BASE / 1000 + 0.0005, spot.z);
+    const R = CRANK_THROW / 1000, L = ROD_LENGTH / 1000, th = (theta * Math.PI) / 180;
+    const pin = new THREE.Vector3(R * Math.sin(th), R * Math.cos(th), 0);
+    const yw = R * Math.cos(th) + Math.sqrt(L * L - (R * Math.sin(th)) ** 2);
+    const wrist = new THREE.Vector3(0, yw, 0);
+    const X = new THREE.Vector3(), Y = new THREE.Vector3(0, 1, 0), Z = new THREE.Vector3(0, 0, 1);
+    const turn = (axis: THREE.Vector3, a: number) => new THREE.Quaternion().setFromAxisAngle(axis, a);
+    const at = (x: THREE.Vector3, q = new THREE.Quaternion()) => new THREE.Matrix4().compose(O.clone().add(x), q, new THREE.Vector3(1, 1, 1));
+    const w = (x: THREE.Vector3) => O.clone().add(x);
+    const designs = ['block', 'crankshaft', 'rod', 'piston'].map(fromTemplate);
+    keepDesigns(designs);
+    const block = await placeDesignAt(designs[0], at(X));
+    const crank = await placeDesignAt(designs[1], at(X, turn(Z, -th)));
+    const rod = await placeDesignAt(designs[2], at(pin, turn(Z, Math.atan2(R * Math.sin(th), yw - R * Math.cos(th)))));
+    const piston = await placeDesignAt(designs[3], at(wrist, turn(Y, Math.PI / 2)));
+    if (!block || !crank || !rod || !piston) return null;
+    await joinAt(0, null, block, vec(block.pose.p), Y);
+    await joinAt(1, block, crank, w(X), Z);
+    await joinAt(1, crank, rod, w(pin), Z);
+    await joinAt(1, rod, piston, w(wrist), Z);
+    await joinAt(2, block, piston, w(new THREE.Vector3(0, yw + PISTON_CROWN / 1000, 0)), Y);
+    regroup();
+    select(piston.uid);
+    set({ note: 'A single from the Part Studio’s templates, joined. Select the piston and make it a cylinder.' });
+    return { block: block.uid, crank: crank.uid, rod: rod.uid, piston: piston.uid };
+  } finally {
+    setRun(was);
+  }
+}
+
+
+/** A joint's anchor and axis in the world now (a's frame, or the world's for the bench). */
+/**
+ * A joint's point and axis in the world, from the kernel's own anchors on the part that is
+ * staying (`keep`), so that part is joined again exactly where it was: a point a fraction of a
+ * millimetre off a crank's real axis would fight the bearing at every turn.
+ */
+function jointWorld(j: JointRec, f: JointFrame | null, poses: Map<number, Pose>, keep: (uid: number) => boolean): { p: THREE.Vector3; axis: THREE.Vector3 } | null {
+  const at = (uid: number, l: V3, ax: V3) => {
+    const pose = poses.get(uid);
+    if (!pose) return null;
+    const q = new THREE.Quaternion(...pose.q);
+    return { p: vec(l).applyQuaternion(q).add(vec(pose.p)), axis: vec(ax).applyQuaternion(q) };
+  };
+  const la = f?.la ?? j.la, axa = f?.axa ?? j.axa;
+  if (f && keep(j.b)) return at(j.b, f.lb, f.axb);
+  if (!j.a) return { p: vec(la), axis: vec(axa) };
+  return at(j.a, la, axa) ?? (f ? at(j.b, f.lb, f.axb) : null);
+}
+
+/**
+ * Rebuild every bench part made from design `d` (an edited version of it) where it lies: the
+ * design frame stays put, so a part whose shape changed keeps its place. Its joints are made
+ * again at the same points, and any cylinder it was part of is measured and made again, with
+ * the same valves and controls. Returns how many parts were replaced.
+ */
+export async function replaceOnBench(d: PartDesign): Promise<number> {
+  const olds = get().parts.filter((p) => p.spec.design?.id === d.id);
+  if (!olds.length) return 0;
+  const was = get().paused;
+  setRun(true);
+  try {
+    const fresh = await compile(d);
+    if (!fresh.frame) {
+      const m = await kernel.meshMass(fresh.verts, fresh.tris, materialByKey(d.material).density);
+      if (m) setMass(fresh, m);
+    }
+    if (!fresh.frame) return 0;
+    const spec = await designSpec(d);
+    const uids = new Set(olds.map((r) => r.uid));
+    // Where everything is now, and what hangs off the parts being replaced. A snapshot from
+    // before the pause would put the joints where a running crank used to be.
+    await kernel.current();
+    const poses = new Map<number, Pose>();
+    for (const r of get().parts) {
+      const p = poseOf(r.kid);
+      if (p) poses.set(r.uid, p);
+    }
+    const joints: { j: JointRec; at: ReturnType<typeof jointWorld> }[] = [];
+    for (const j of get().joints.filter((x) => uids.has(x.a) || uids.has(x.b))) {
+      joints.push({ j, at: jointWorld(j, await jointFrame(j.id), poses, (u) => !uids.has(u)) });
+    }
+    const cyls = get().cyls.filter((c) => [c.piston, ...c.parts, ...c.housing].some((u) => uids.has(u)));
+    const loads = new Map(cyls.map((c) => [c.piston, get().loads[c.joints.main] ?? 0]));
+    for (const c of cyls) await removeCylinder(c.id);
+    for (const { j } of joints) {
+      await kernel.call('fo_joint_remove', j.id);
+      set((s) => ({ joints: s.joints.filter((x) => x.id !== j.id) }));
+    }
+    // The design frame where each old part had it, then the new body in it.
+    const newPose = new Map<number, Pose>();
+    for (const r of olds) {
+      const old = r.spec.design ? compiledOf(r.spec.design) : undefined;
+      const pose = poses.get(r.uid);
+      if (!old?.frame || !pose) continue;
+      const body = new THREE.Matrix4().compose(vec(pose.p), new THREE.Quaternion(...pose.q), new THREE.Vector3(1, 1, 1));
+      const frame = body.multiply(new THREE.Matrix4().compose(old.frame.com, old.frame.q, new THREE.Vector3(1, 1, 1)).invert());
+      const nb = frame.multiply(new THREE.Matrix4().compose(fresh.frame.com, fresh.frame.q, new THREE.Vector3(1, 1, 1)));
+      const p = new THREE.Vector3(), q = new THREE.Quaternion();
+      nb.decompose(p, q, new THREE.Vector3());
+      newPose.set(r.uid, { p: v3(p), q: [q.x, q.y, q.z, q.w] });
+    }
+    // Out with the old (the kernel drops its joints and engines with it), in with the new, same uid.
+    kernel.remove(olds.map((r) => r.kid));
+    olds.forEach((r) => view.removePart(r.uid));
+    set((s) => ({ parts: s.parts.filter((p) => !uids.has(p.uid)) }));
+    for (const r of olds) {
+      const pose = newPose.get(r.uid);
+      if (pose) await spawn(r.uid, spec, pose);
+    }
+    // The joints again, at the same points.
+    const placed = (uid: number) => {
+      const pose = newPose.get(uid) ?? poses.get(uid);
+      return pose ? { uid, pose } : null;
+    };
+    const ids = new Map<number, number>();
+    for (const { j, at } of joints) {
+      if (!at || !partOf(j.b)) continue;
+      const a = j.a ? placed(j.a) : null;
+      if (j.a && !a) continue;
+      const id = await joinAt(j.kind, a, { uid: j.b }, at.p, at.axis);
+      if (!id) continue;
+      ids.set(j.id, id);
+      set((s) => ({ joints: s.joints.map((x) => (x.id === id ? { ...x, motor: j.motor, props: j.props } : x)) }));
+      if (j.motor.on) setMotor(id, j.motor);
+      if (j.props) applyJointProps(id, j.props);
+    }
+    regroup();
+    // And the cylinders, measured from the new solids.
+    const notes: string[] = [];
+    for (const c of cyls) {
+      const r = partOf(c.piston);
+      if (!r) continue;
+      await draftCylinder(c.piston);
+      const dr = get().cylDraft;
+      if (!dr?.m || !dr.probe || !dr.crownLocal || dr.problem) {
+        notes.push(dr?.problem ?? 'A cylinder could not be measured again.');
+        continue;
+      }
+      const input = [...dr.crownLocal, ...v3(dr.m.head), dr.m.chamber, dr.m.bore, c.input[8], ...c.input.slice(9, 21)];
+      const id = await addCylinder(r, input, dr.probe, dr.m.housing, c.ctl, dr.m.bore);
+      if (id && loads.get(c.piston)) setCrankLoad(dr.probe.main, loads.get(c.piston)!);
+      const made = get().cyls.find((x) => x.id === id);
+      if (made) notes.push(`Cylinder made again: ${cylLine(made)}.`);
+    }
+    set({ cylDraft: null, note: `${d.name}: ${olds.length} on the bench rebuilt where ${olds.length > 1 ? 'they were' : 'it was'}.${notes.length ? ' ' + notes.join(' ') : ''}` });
+    return olds.length;
+  } finally {
+    setRun(was);
+  }
+}
+
+const cylLine = (c: CylRec) => `${(c.bore * 1000).toFixed(1)} × ${(c.made.stroke * 1000).toFixed(1)} mm, ${(c.made.swept * 1e6).toFixed(0)} cc, ${c.made.cr.toFixed(2)} : 1`;
 
 // Collision groups: parts joined together (directly or through others) do not collide with each other.
 const groups = new Map<number, number>();
@@ -552,10 +1057,12 @@ function regroup() {
     while (parent.get(x) !== undefined && parent.get(x) !== x) x = parent.get(x)!;
     return x;
   };
-  for (const j of get().joints) {
-    if (!j.a) continue;
-    for (const u of [j.a, j.b]) if (!parent.has(u)) parent.set(u, u);
-    parent.set(find(j.a), find(j.b));
+  const pairs: [number, number][] = get().joints.filter((j) => j.a).map((j) => [j.a, j.b]);
+  // A cylinder's head and barrel enclose its piston: they must not collide either.
+  for (const c of get().cyls) for (const h of c.housing) pairs.push([c.piston, h]);
+  for (const [a, b] of pairs) {
+    for (const u of [a, b]) if (!parent.has(u)) parent.set(u, u);
+    parent.set(find(a), find(b));
   }
   const ids = new Map<number, number>();
   for (const u of [...groups.keys(), ...parent.keys()]) {
@@ -897,7 +1404,9 @@ export interface Saved {
   /** Designs saved from the Part Studio (the cabinet's “My parts”). */
   myParts?: PartDesign[];
   /** Joints, by index into `parts` (−1 = the bench). */
-  joints?: { a: number; b: number; kind: JointKind; la: V3; axa: V3; motor: JointRec['motor'] }[];
+  joints?: { a: number; b: number; kind: JointKind; la: V3; axa: V3; motor: JointRec['motor']; props?: JointProps }[];
+  /** Cylinders made from the player's parts, by index into `parts`, with what made them. */
+  cyls?: { piston: number; housing: number[]; input: number[]; ctl: CylCtl; bore: number; load?: number }[];
 }
 
 export function saveState(): Saved {
@@ -917,8 +1426,15 @@ export function saveState(): Saved {
     lamp: s.lamp.on && s.lamp.power === 1 ? undefined : s.lamp,
     myParts: s.myParts.length ? s.myParts : undefined,
     joints: s.joints.length
-      ? s.joints.map((j) => ({ a: j.a ? s.parts.findIndex((p) => p.uid === j.a) : -1, b: s.parts.findIndex((p) => p.uid === j.b), kind: j.kind, la: j.la, axa: j.axa, motor: j.motor }))
+      ? s.joints.map((j) => ({ a: j.a ? s.parts.findIndex((p) => p.uid === j.a) : -1, b: s.parts.findIndex((p) => p.uid === j.b), kind: j.kind, la: j.la, axa: j.axa, motor: j.motor, props: j.props }))
           .filter((j) => j.b >= 0 && (j.a >= 0 || j.a === -1))
+      : undefined,
+    cyls: s.cyls.length
+      ? s.cyls.map((c) => ({
+          piston: s.parts.findIndex((p) => p.uid === c.piston),
+          housing: c.housing.map((h) => s.parts.findIndex((p) => p.uid === h)).filter((i) => i >= 0),
+          input: c.input, ctl: c.ctl, bore: c.bore, load: s.loads[c.joints.main] || undefined,
+        })).filter((c) => c.piston >= 0)
       : undefined,
   };
 }
@@ -985,9 +1501,22 @@ export async function restore(d: Saved) {
     const id = (await kernel.call('fo_joint_add', j.kind, ra?.kid ?? 0, rb.kid, p.x, p.y, p.z, axis.x, axis.y, axis.z)) as number;
     if (!id) continue;
     const motor = j.motor ?? { on: false, speed: 0, max: 0 };
-    set((s) => ({ joints: [...s.joints, { id, kind: j.kind, a, b: rb.uid, la: j.la, axa: j.axa, motor }] }));
+    set((s) => ({ joints: [...s.joints, { id, kind: j.kind, a, b: rb.uid, la: j.la, axa: j.axa, motor, props: j.props }] }));
+    await syncJoint(id);
     if (motor.on) setMotor(id, motor);
   }
+  // Cylinders: the train is found afresh from the joints; the rest was saved.
+  for (const c of d.cyls ?? []) {
+    const r = partOf(uidAt.get(c.piston) ?? -1);
+    if (!r || !Array.isArray(c.input) || c.input.length !== 21) continue;
+    const probe = decodeProbe(await kernel.list('fo_cyl_probe', r.kid));
+    if (typeof probe === 'number') continue;
+    const housing = c.housing.map((i) => uidAt.get(i)).filter((u): u is number => u != null);
+    if (await addCylinder(r, c.input, probe, housing, { ...CYL_CTL, ...c.ctl }, c.bore) && c.load) setCrankLoad(probe.main, c.load);
+  }
+  // The player's own friction and stops go on last, over what a cylinder gave its train.
+  for (const j of get().joints) if (j.props) applyJointProps(j.id, j.props);
+  set({ note: null });
   regroup();
   const e = d.engine;
   if (e) {

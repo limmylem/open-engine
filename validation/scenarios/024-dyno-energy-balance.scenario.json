@@ -1,0 +1,15 @@
+{
+  "name": "Dynamometer: energy balance through the train, and BMEP at full throttle",
+  "kind": "dyno_balance",
+  "reference": "Conservation of energy (gas work on the piston = dyno power + friction in bearings, slide and rings), and naturally aspirated petrol engines' BMEP at peak torque, 8.5–10.5 bar (Heywood 1988, §2.7)",
+  "params": {
+    "rpm": [2000.0, 3000.0, 4000.0],
+    "settle": 0.7,
+    "revs": 16.0,
+    "wall_k": 420.0
+  },
+  "tolerance": {
+    "balance": 0.01,
+    "bmep_bar": [8.5, 10.5]
+  }
+}

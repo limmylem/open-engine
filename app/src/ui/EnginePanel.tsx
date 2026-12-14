@@ -13,7 +13,7 @@ export function useTick(ms: number) {
 }
 
 /** A reading smoothed over a fraction of a second (a single cylinder's speed wobbles every stroke). */
-function useSmooth(v: number, tau = 0.35) {
+export function useSmooth(v: number, tau = 0.35) {
   const r = useRef({ v, t: performance.now() });
   const now = performance.now();
   const dt = Math.min((now - r.current.t) / 1000, 1);
@@ -263,16 +263,28 @@ export function Slider(p: { id: string; label: string; value: number; min: numbe
 /** Line colours of the cylinders' loops (also the swatches in the cylinder table). */
 export const CYL_COLOURS = ['#c4361f', '#2f72c4'];
 
+/** What a p–V chart draws: each cylinder's last cycle (720 pressures then 720 volumes) and its gas now. */
+export interface PvSource {
+  traces: number[][];
+  now: (GasState | null)[];
+  last: GasState['last'] | undefined;
+}
+
+/** The kit engine's loops. */
+function kitPv(): PvSource {
+  const st = engineState();
+  return { traces: kernelRef()?.trace ?? [], now: st?.cyl ?? [], last: st?.gas?.last };
+}
+
 /** Each cylinder's last full cycle, pressure against volume, with its gas's state now as a dot. */
-function PvChart() {
+export function PvChart({ src = kitPv }: { src?: () => PvSource }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const [hover, setHover] = useState<{ x: number; y: number; i: number; c: number } | null>(null);
   const geom = useRef<{ px: (v: number) => number; py: (p: number) => number } | null>(null);
   useTick(120);
-  const k = kernelRef();
-  const traces = (k?.trace ?? []).filter((t) => t.length >= 1440);
-  const st = engineState();
-  const n = st?.cylinders ?? 1;
+  const S = src();
+  const traces = S.traces.filter((t) => t.length >= 1440);
+  const n = Math.max(1, S.now.length);
 
   useEffect(() => {
     const c = ref.current;
@@ -289,15 +301,15 @@ function PvChart() {
     const line = css.getPropertyValue('--line').trim() || '#ccc';
     const panel = css.getPropertyValue('--panel').trim() || '#fff';
     const L = 38, R = 8, T = 8, B = 26;
-    const loops = (k?.trace ?? []).map((t) => {
+    const loops = S.traces.map((t) => {
       const pts: [number, number][] = [];
       for (let i = 0; i < 720 && t.length >= 1440; i++) if (t[720 + i] > 0) pts.push([t[720 + i] * 1e6, t[i] / 1e5]);
       return pts;
     });
     const all = loops.flat();
-    const vtop = Math.max(...all.map((q) => q[0]), ...(st?.cyl ?? []).map((g) => (g ? g.volume * 1e6 : 0)), 1);
+    const vtop = Math.max(...all.map((q) => q[0]), ...S.now.map((g) => (g ? g.volume * 1e6 : 0)), 1);
     const vmax = Math.max(250, vtop) * 1.05;
-    const pmax = Math.max(10, ...all.map((q) => q[1]), ...(st?.cyl ?? []).map((g) => (g ? g.p / 1e5 : 0))) * 1.08;
+    const pmax = Math.max(10, ...all.map((q) => q[1]), ...S.now.map((g) => (g ? g.p / 1e5 : 0))) * 1.08;
     const px = (v: number) => L + (v / vmax) * (w - L - R);
     const py = (p: number) => h - B - (p / pmax) * (h - B - T);
     geom.current = { px, py };
@@ -337,9 +349,9 @@ function PvChart() {
       g.fillStyle = ink;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
-      g.fillText(st?.gas ? 'Turn the engine through a full cycle to draw its loop' : 'The loop appears once the head seals the cylinder', (L + w - R) / 2, (T + h - B) / 2);
+      g.fillText(S.now.some(Boolean) ? 'Turn it through a cycle to draw its loop' : 'The loop appears once the head seals it', (L + w - R) / 2, (T + h - B) / 2);
     }
-    (st?.cyl ?? []).forEach((gas, ci) => {
+    S.now.forEach((gas, ci) => {
       if (!gas) return;
       const x = px(gas.volume * 1e6), y = py(gas.p / 1e5);
       g.fillStyle = panel;
@@ -352,7 +364,7 @@ function PvChart() {
       g.fill();
     });
     if (hover) {
-      const t = k?.trace[hover.c];
+      const t = S.traces[hover.c];
       if (t && t.length >= 1440) {
         g.strokeStyle = ink;
         g.lineWidth = 1;
@@ -369,7 +381,7 @@ function PvChart() {
     const gm = geom.current;
     if (!gm) return;
     let best: { i: number; c: number } | null = null, bd = 24 * 24;
-    (k?.trace ?? []).forEach((t, c) => {
+    S.traces.forEach((t, c) => {
       if (t.length < 1440) return;
       for (let i = 0; i < 720; i++) {
         if (!(t[720 + i] > 0)) continue;
@@ -385,12 +397,12 @@ function PvChart() {
     setHover(b ? { x, y, i: b.i, c: b.c } : null);
   };
 
-  const l = st?.gas?.last;
+  const l = S.last;
   const label = l
     ? `Pressure against volume over the last cycle${n > 1 ? ', one loop per cylinder' : ''}: peak ${(l.peakP / 1e5).toFixed(1)} bar at ${l.peakDeg.toFixed(0)} degrees after firing top dead centre.`
     : 'Pressure against volume: no cycle recorded yet.';
   const phase = (i: number) => (i < 180 ? `${i}° after firing TDC · power` : i < 360 ? `${i}° · exhaust` : i < 540 ? `${i}° · intake` : `${i}° · compression`);
-  const ht = hover ? k?.trace[hover.c] : undefined;
+  const ht = hover ? S.traces[hover.c] : undefined;
   return (
     <div className="pv">
       <canvas ref={ref} role="img" aria-label={label} onPointerMove={onMove} onPointerLeave={() => setHover(null)} />

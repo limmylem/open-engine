@@ -533,13 +533,11 @@ pub fn player_built_single(p: &Value, tol: &Value) -> Outcome {
     let crown = px + pq * crown_local;
     w.add_joint(JointKind::Slider, 0, r.piston, crown, -Vector::Y);
     let head = Vector::Y * (rr + s.rod + s.ch + s.squish);
-    let area = 0.25 * PI * s.bore * s.bore;
-    let gap = (head - crown).dot(Vector::Y);
     let cyl = fo_mech::Cylinder {
         piston: r.piston,
-        crown,
-        gap,
-        volume: area * gap + s.chamber,
+        crown: crown_local,
+        head,
+        chamber: s.chamber,
         bore: s.bore,
         breathing: fo_mech::Breathing::stock(s.bore, s.stroke),
         friction: true,
@@ -577,5 +575,103 @@ pub fn player_built_single(p: &Value, tol: &Value) -> Outcome {
             d_imep * 100.0,
             d_eta * 100.0
         ),
+    }
+}
+
+/// The bench single, warm, on a dynamometer at full throttle at each speed in `rpm`.
+fn dyno_sweep(s: &RigSpec, rpm: &[f64], settle: f64, revs: f64) -> Option<Vec<(fo_mech::DynoPoint, f64)>> {
+    let mut w = World::empty(1.0 / 2000.0);
+    let r = rig::build(&mut w, s, true);
+    let lhv = w.engine(r.engine)?.gas.fuel.lhv;
+    let mut out = Vec::new();
+    for (i, &n) in rpm.iter().enumerate() {
+        // The first point also spins the engine up from rest.
+        out.push((fo_mech::dyno_point(&mut w, r.main, n, if i == 0 { 2.0 * settle } else { settle }, revs)?, lhv));
+    }
+    Some(out)
+}
+
+fn list(p: &Value, key: &str) -> Vec<f64> {
+    p[key].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default()
+}
+
+/// The dynamometer on the bench single, warm and at full throttle. Energy is conserved through
+/// the whole train: the gas's work on the piston is what the dyno takes plus what the bearings,
+/// slide and rings turn to heat. And the brake mean effective pressure at peak torque is what
+/// naturally aspirated petrol engines make (Heywood 1988, §2.7: 8.5–10.5 bar).
+pub fn dyno_balance(p: &Value, tol: &Value) -> Outcome {
+    let mut s = RigSpec::bench_single(Vector::ZERO);
+    s.settings.wall_t = num(p, "wall_k");
+    s.settings.throttle = 1.0;
+    let speeds = list(p, "rpm");
+    let Some(rows) = dyno_sweep(&s, &speeds, num(p, "settle"), num(p, "revs")) else {
+        return Outcome { pass: false, detail: "the dyno found no joint".into() };
+    };
+    let vd = 0.25 * PI * s.bore * s.bore * s.stroke;
+    let mut worst = 0.0f64;
+    let mut peak_bmep = 0.0f64;
+    let mut all_fired = true;
+    let mut detail = Vec::new();
+    for (d, lhv) in &rows {
+        let balance = (d.indicated - d.power - d.friction) / d.indicated;
+        worst = worst.max(balance.abs());
+        let bmep = 4.0 * PI * d.torque / vd;
+        peak_bmep = peak_bmep.max(bmep);
+        all_fired &= d.fired == d.cycles && d.cycles > 0;
+        let eta = d.power / (d.fuel * lhv);
+        detail.push(format!(
+            "{:.0} rpm: {:.2} N·m, BMEP {:.2} bar, brake {:.0} W + friction {:.0} W vs gas {:.0} W ({:+.2} %), η brake {:.1} %",
+            d.rpm,
+            d.torque,
+            bmep / 1e5,
+            d.power,
+            d.friction,
+            d.indicated,
+            balance * 100.0,
+            eta * 100.0
+        ));
+    }
+    let band = list(tol, "bmep_bar");
+    let pass = rows.len() == speeds.len()
+        && worst < num(tol, "balance")
+        && all_fired
+        && peak_bmep / 1e5 >= band[0]
+        && peak_bmep / 1e5 <= band[1];
+    Outcome { pass, detail: format!("{}; largest imbalance {:.2} %", detail.join("; "), worst * 100.0) }
+}
+
+/// The same single at several compression ratios, on the dyno at one speed, full throttle:
+/// indicated efficiency must rise with compression, and by about what the fuel–air cycle
+/// says less the extra heat a smaller, hotter chamber loses (Heywood 1988, ch. 5 and §9.3).
+pub fn compression_scaling(p: &Value, tol: &Value) -> Outcome {
+    let crs = list(p, "cr");
+    let rpm = num(p, "rpm");
+    let mut etas = Vec::new();
+    let mut detail = Vec::new();
+    for &cr in &crs {
+        let mut s = RigSpec::bench_single(Vector::ZERO);
+        let area = 0.25 * PI * s.bore * s.bore;
+        s.chamber = area * s.stroke / (cr - 1.0) - area * s.squish;
+        s.settings.wall_t = num(p, "wall_k");
+        s.settings.throttle = 1.0;
+        let Some(rows) = dyno_sweep(&s, &[rpm], num(p, "settle"), num(p, "revs")) else {
+            return Outcome { pass: false, detail: "the dyno found no joint".into() };
+        };
+        let (d, lhv) = rows[0];
+        let eta_i = d.indicated / (d.fuel * lhv);
+        let eta_b = d.power / (d.fuel * lhv);
+        etas.push(eta_i);
+        detail.push(format!("{cr:.1} : 1 → η indicated {:.1} %, brake {:.1} %, {:.2} N·m", eta_i * 100.0, eta_b * 100.0, d.torque));
+    }
+    let rising = etas.windows(2).all(|x| x[1] > x[0]);
+    let ratio = etas.last().copied().unwrap_or(0.0) / etas.first().copied().unwrap_or(1.0);
+    // The air-standard Otto cycle with γ = 1.3 for comparison: an upper bound on the gain.
+    let otto = |r: f64| 1.0 - r.powf(-0.3);
+    let ideal = otto(*crs.last().unwrap()) / otto(crs[0]);
+    let band = list(tol, "ratio");
+    let pass = rising && ratio >= band[0] && ratio <= band[1] && ratio < ideal;
+    Outcome {
+        pass,
+        detail: format!("{}; {:.1} → {:.1} : 1 gains ×{:.3} (air-standard Otto, γ 1.3: ×{:.3})", detail.join("; "), crs[0], crs.last().unwrap(), ratio, ideal),
     }
 }

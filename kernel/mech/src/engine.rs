@@ -138,6 +138,8 @@ impl Engine {
             return;
         }
         let p = self.gas.p();
+        // The pressure where the piston is now: with the solver's predict step this is
+        // Störmer–Verlet, which keeps the gas spring's energy (scenario 012).
         self.p_force = p;
         let f = (self.p_force - amb.pressure_pa) * self.area;
         bodies[self.ip].f_ext -= self.axis * f;

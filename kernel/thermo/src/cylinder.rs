@@ -326,6 +326,21 @@ impl CylinderGas {
         }
         self.v = v1;
         self.cycle.work += gas_work;
+        if !(self.u.is_finite() && self.p().is_finite() && self.man_u.is_finite() && self.wall.is_finite() && self.wall_bulk.is_finite()) {
+            self.recover(amb_p, amb_t);
+        }
+    }
+
+    /// The gas state went non-finite (a mechanism tore itself apart, say): refill the cylinder
+    /// with fresh air at ambient rather than poison everything that reads it. Fuel in the tank,
+    /// the cycle count and the settings stay.
+    fn recover(&mut self, amb_p: f64, amb_t: f64) {
+        let v = if self.v.is_finite() && self.v > 0.0 { self.v } else { self.geo.displacement };
+        let mut fresh = CylinderGas::new(self.geo, self.intake, self.exhaust, self.s, v, amb_p, amb_t);
+        fresh.tank = self.tank;
+        fresh.cycles = self.cycles;
+        fresh.plate = if self.plate.is_finite() { self.plate } else { fresh.plate };
+        *self = fresh;
     }
 
     /// Spark, intake closing, exhaust opening and the cycle boundary, crossed going forward.
@@ -447,6 +462,9 @@ impl CylinderGas {
         let q = hc * area * (t - self.wall) * ds;
         // Never cool the gas past the wall in one step.
         let cap = (self.u - self.model.energy(&self.cyl, self.wall)).abs();
+        if !(cap.is_finite() && q.is_finite()) {
+            return;
+        }
         let q = q.clamp(-cap, cap);
         self.u -= q;
         self.cycle.heat_loss += q;

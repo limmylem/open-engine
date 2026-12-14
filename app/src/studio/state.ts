@@ -3,7 +3,7 @@
 import { create } from 'zustand';
 import type { MeshMass } from '../kernel/client';
 import { materialByKey } from '../parts/catalog';
-import { addPart, designSpec, kernelRef, useStore } from '../store';
+import { addPart, designSpec, kernelRef, replaceOnBench, useStore } from '../store';
 import { build, kernelMesh, loadCsg, type Built } from './csg';
 import {
   FEATURE_LABEL, fromTemplate, nextId, PLANES, type Feature, type FeatureKind, type PartDesign, type Plane, type Shape, type V2,
@@ -304,6 +304,15 @@ export async function placeDesign() {
   closeStudio();
   const spec = await designSpec(d);
   await addPart(spec);
+}
+
+/** Save, close the studio and rebuild this design's copies on the bench where they are. */
+export async function updateBench() {
+  const d = get().design;
+  if (!d || !get().built?.tri.length) return;
+  saveDesign();
+  closeStudio();
+  await replaceOnBench(structuredClone(d));
 }
 
 export function deleteDesign(id: string) {

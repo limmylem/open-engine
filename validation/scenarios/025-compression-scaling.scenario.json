@@ -1,0 +1,15 @@
+{
+  "name": "Compression ratio: indicated efficiency of the bench single at 6, 8.5 and 10 : 1",
+  "kind": "compression_scaling",
+  "reference": "Fuel–air cycle efficiency rises with compression ratio, and a real engine gains less than the air-standard Otto cycle because a smaller, hotter chamber loses more heat (Heywood 1988, ch. 5 and §9.3): from 6 to 10 : 1, about ×1.08–1.20",
+  "params": {
+    "cr": [6.0, 8.5, 10.0],
+    "rpm": 3000.0,
+    "settle": 1.0,
+    "revs": 16.0,
+    "wall_k": 420.0
+  },
+  "tolerance": {
+    "ratio": [1.08, 1.2]
+  }
+}

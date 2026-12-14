@@ -65,7 +65,7 @@
 39. [Risk register](#39-risk-register)
 40. [Effort and timeline](#40-effort-and-timeline)
 41. [Open decisions](#41-open-decisions)
-42. [Immediate next steps (Sprints 1–3)](#42-immediate-next-steps-sprints-13)
+42. [Immediate next steps (Sprints 1–6)](#42-immediate-next-steps-sprints-16)
 
 **Appendices**
 
@@ -1392,7 +1392,7 @@ These need an answer from the project owner; each has a recommended default.
 | Name | "Open Engine" (the repository name); "Firing Order" was the first placeholder | Confirm before Stage G |
 | Bench wood | Maple / oak / beech | Maple butcher block |
 
-## 42. Immediate next steps (Sprints 1–5)
+## 42. Immediate next steps (Sprints 1–6)
 
 When building starts, the first sprint covers Phase 0 and the start of Phase 1:
 
@@ -1494,28 +1494,62 @@ The editor work was finished first. Then the sprint went into Phase 13 (pulled f
   - concave parts collide as their convex hull;
   - designed parts don't burn fuel yet;
   - no fillets, sketch constraints, or import and export.
-- **Deferred to after Sprint 5:**
+- **Deferred again, to after Sprint 6:**
   - rubber mounts and balance weights;
   - three- and four-cylinder kit layouts (the player's own parts may get there first);
   - intake and exhaust pipes (Phase 8).
 
-**Sprint 5 (next): engines made of your own parts.** The goal is a player-designed single (their own crank, rod, piston, barrel and head, joined in the Part Studio and on the bench) that fires, runs, and is measured on a dyno against real engines.
+### Sprint 5 status (2026-12-14): done; roles, cams and convex decomposition deferred
 
-1. **Chamber recognition (Phase 6, for any parts).**
-   - A barrel's bore, a piston sliding in it on a slider joint, and a head closing it make a chamber.
-   - The kernel finds the bore from the round face the joint is on. It measures the clearance volume from the solids (manifold can subtract the piston and head from the bore's cylinder).
-   - The chamber's volume follows the slider's travel exactly, and the same 0-D gas model as the kit engine runs on it.
-   - Validation: a player-built copy of the bench single must match the kit engine's IMEP and efficiency.
-2. **Physical roles (Phase 13).** Mark a face as a spark plug boss, an intake or exhaust port (with a valve size), a sealing face or a bearing. Roles are inferred where possible; the player can override them.
-3. **Valve timing from the player's own drive.**
-   - A gear coupling between two revolute joints (a ratio, Phase 4) drives a cam.
-   - The cam's lobes are designed in the Part Studio, and the valve events follow from its shape.
-   - Until gears land, a "timing" joint setting gives events in crank degrees.
-4. **A dyno (Phase 16 core).** Clamp a brake to any shaft and sweep speed. Plot torque, power, BSFC and efficiency, and compare against a reference band of real small engines. The point is to see whether an invention beats today's engines.
-5. **Joint limits, friction and damping in the UI;** bearings as parts with real friction (Phase 4).
-6. **Convex decomposition** of concave parts (V-HACD- or CoACD-style), so a crank can swing through a crankcase's opening without being joined to it.
+**The exit criteria are met.**
 
-Exit criteria for Sprint 5: an engine drawn entirely in the Part Studio starts and runs, its dyno curve is within the validated band, and changing its bore, cam or compression in the Part Studio changes its power the way the physics says it should.
+- The Part Studio's template single (block, crankshaft, rod, piston) is drawn entirely as Part Studio parts and joined with the player's own joints. Its cylinder is measured from the solids at 8.52 : 1. It starts on its starter and runs to its rev limit.
+- On the dyno its full-throttle BMEP is 9–10.4 bar, inside the band naturally aspirated petrol engines reach (8.5–10.5 bar).
+- Lowering the head 1.5 mm in the Part Studio and updating the bench takes it to 10.5 : 1. Torque rises about 5 % and brake efficiency rises about 1.5 points, a little under the ideal Otto cycle's gain, as heat loss predicts.
+- The browser smoke test checks all of this on every push.
+
+What was built, against the plan above:
+
+1. **Chamber recognition: done, split between kernel and app.**
+   - The kernel finds the crank train from the player's joints: slider, wrist pin, crank pin, main bearing.
+   - The app measures the bore, the head and the chamber's volume from the solids, subtracting every part from the bore with manifold.
+   - Scenario 023: the bench single's parts on a player's own joints match the kit engine to 0.7 %.
+   - The chamber's volume follows the piston exactly.
+2. **Physical roles: deferred.** Ports and plugs are set in the cylinder panel, not read from faces.
+3. **Valve timing: the fallback only.** Events in crank degrees, edited in BTDC/ABDC/BBDC/ATDC. Gears and Part Studio cams are deferred.
+4. **The dyno: done.**
+   - It goes on any revolute joint and gives torque, power, BMEP, brake efficiency and BSFC, against the reference band and efficiency marks.
+   - Scenario 024: brake power + friction = gas work to 0.54 %.
+   - Scenario 025: indicated efficiency gains ×1.174 from 6 to 10 : 1, against ×1.200 for the ideal Otto cycle.
+5. **Joint friction, damping and slider stops in the UI: done.** A cylinder gives its train realistic bearing and ring friction.
+6. **Convex decomposition: deferred.** Joined parts, and a cylinder's housing and piston, don't collide with each other, which is enough for a single.
+
+Also built:
+
+- **"Update the bench."** Edit a design and every copy on the bench is rebuilt where it lies, rejoined at the kernel's own anchors, and its cylinder measured again.
+- **A better velocity phase in the solver.** The dyno exposed it.
+  - Motor and friction impulses used to act on the two bodies on a joint alone. The next position solve then shared that velocity with the rest of the mechanism, which amounted to an inelastic collision every substep. Brake power read 3–9 % low.
+  - They are now solved with a velocity projection of every joint (RATTLE) and booked exactly, J·(u0 + u1)/2.
+  - Every scenario still passes, several more closely, for about 5 % more time per step.
+- **Robustness.** The kernel reports its panic message instead of trapping silently. A non-finite gas state is refilled with fresh air. Joints with non-finite points are refused.
+- **The decisions are in `docs/adr/0006`.**
+
+**Sprint 6 (next): honest limits, and engines nobody has built.** Sprint 5 made the player's own engine run and measured it. Sprint 6 makes sure an invention can't win by exploiting what the model leaves out, and widens what can be built.
+
+1. **Knock (Phase 7).**
+   - An autoignition integral (Livengood–Wu, with a Douaud–Eyzat correlation for octane) on the end gas.
+   - Knock intensity, and a knock-limited spark advance found by the dyno.
+   - Without it, compression is free, and "more compression" would beat every real engine.
+   - Validation: the knock-limited compression ratio of a 2-valve single on 95 RON against published data.
+2. **Gears and cams from the player's own parts (Phase 4).**
+   - A gear coupling between two revolute joints, with a ratio.
+   - A cam drawn in the Part Studio, with its follower's lift found from the lobe's profile, so valve events follow from the shape.
+3. **Physical roles (Phase 13).** Mark faces as an intake or exhaust port (sized by the valve), a plug boss, or a bearing, so the cylinder reads them instead of asking.
+4. **Several cylinders on one crank of the player's own,** with the dyno taking all of them. Validation: a player-built twin fires at the intervals its crank dictates (as scenarios 014–017 do for the kit).
+5. **Convex decomposition** of concave parts, so a crank can swing inside a crankcase without being joined to it.
+6. **A second physics world for the dyno,** so a sweep doesn't freeze the bench.
+
+Exit criteria for Sprint 6: an engine with a cam and gear train of the player's own design runs and is measured; raising its compression past the knock limit stops paying; a twin built from the player's own parts fires on schedule.
 
 ---
 

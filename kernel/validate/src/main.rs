@@ -218,6 +218,8 @@ fn main() {
             "otto_cycle" => mechanisms::otto_cycle(&s.params, &s.tolerance),
             "fired_engine" => mechanisms::fired_engine(&s.params, &s.tolerance),
             "player_built_single" => mechanisms::player_built_single(&s.params, &s.tolerance),
+            "dyno_balance" => mechanisms::dyno_balance(&s.params, &s.tolerance),
+            "compression_scaling" => mechanisms::compression_scaling(&s.params, &s.tolerance),
             "twin_firing" => designs::twin_firing(&s.params, &s.tolerance),
             "governor_droop" => designs::governor_droop(&s.params, &s.tolerance),
             "scaled_single" => designs::scaled_single(&s.params, &s.tolerance),

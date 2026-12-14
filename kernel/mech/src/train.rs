@@ -209,12 +209,14 @@ impl Breathing {
 #[derive(Clone, Copy, Debug)]
 pub struct Cylinder {
     pub piston: u32,
-    /// Centre of the piston crown, world, now.
+    /// Centre of the piston crown, in the piston's own frame. Like the head and the chamber,
+    /// it doesn't depend on when it was measured, so the train may be turning meanwhile.
     pub crown: Vector,
-    /// From the crown to the head face along the bore axis, now (m).
-    pub gap: f64,
-    /// The gas's volume now (m³), measured from the solids; 0 to take bore area × gap.
-    pub volume: f64,
+    /// A point on the head face where the crown would touch it (world; the head is fixed).
+    pub head: Vector,
+    /// The gas's volume beyond the bore-sized column between the crown and the head (m³): the
+    /// gas fills `chamber + bore area × (head − crown)·axis`. 0 for a flat head over a flat crown.
+    pub chamber: f64,
     pub bore: f64,
     pub breathing: Breathing,
     /// Give the train a small engine's bearing and ring friction.
@@ -261,31 +263,31 @@ impl Made {
 /// Seal the gas between a player's piston and head, and run it as a cylinder on their crank.
 pub fn make_cylinder(w: &mut World, c: &Cylinder, settings: Settings) -> Result<Made, CylinderProblem> {
     let t = find(w, c.piston).map_err(CylinderProblem::Train)?;
-    if !(c.bore > 0.005 && c.bore < 0.5 && c.gap.is_finite() && c.gap > 0.0 && c.gap < 1.0) {
+    let Some(b) = w.body(c.piston) else { return Err(CylinderProblem::Train(TrainProblem::NoSlider)) };
+    let gap = (c.head - (b.x + b.q * c.crown)).dot(t.axis);
+    if !(c.bore > 0.005 && c.bore < 0.5 && gap.is_finite() && gap > 0.0 && gap < 1.0 && c.chamber.is_finite()) {
         return Err(CylinderProblem::Size);
     }
     let area = 0.25 * PI * c.bore * c.bore;
-    let now = if c.volume > 0.0 { c.volume } else { area * c.gap };
+    let now = c.chamber + area * gap;
     let clearance = now - area * t.to_tdc;
     // At least a 30 : 1 squeeze's worth of room at the top: tighter than that, the crown hits.
     let swept = area * t.stroke;
     if clearance < swept / 29.0 {
         return Err(CylinderProblem::HitsHead);
     }
-    let Some(b) = w.body(c.piston) else { return Err(CylinderProblem::Train(TrainProblem::NoSlider)) };
-    let crown = b.q.inverse() * (c.crown - b.x);
     let mut s = settings;
     s.rev_limit = c.breathing.rev_limit * PI / 30.0;
     let spec = EngineSpec {
         piston: c.piston,
         crank_joint: t.main,
         slider_joint: t.slide,
-        head: c.crown + t.axis * c.gap,
+        head: c.head,
         axis: t.axis,
-        crown,
+        crown: c.crown,
         bore: c.bore,
         stroke: t.stroke,
-        chamber: now - area * c.gap,
+        chamber: c.chamber,
         phase: t.phase,
         intake: c.breathing.intake,
         exhaust: c.breathing.exhaust,

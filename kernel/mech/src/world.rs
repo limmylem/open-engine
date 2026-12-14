@@ -432,7 +432,7 @@ impl World {
     /// Join bodies `a` and `b` (0 = the workshop) at world point `p` with world axis `axis`,
     /// as they are posed now. Returns the joint id, or 0 if either body is missing.
     pub fn add_joint(&mut self, kind: JointKind, a: u32, b: u32, p: Vector, axis: Vector) -> u32 {
-        if a == b || axis.length() < 1e-9 {
+        if a == b || !axis.is_finite() || axis.length() < 1e-9 || !p.is_finite() {
             return 0;
         }
         let (Some(fa), Some(fb)) = (self.frame_of(a), self.frame_of(b)) else { return 0 };
@@ -905,9 +905,21 @@ impl World {
             }
         }
 
-        // Joints: motors, friction and brakes, then their readouts.
+        // Joints: motors, friction and brakes as accumulated impulses, each pass followed by
+        // the joints' velocity projection (RATTLE), then the work done and the readouts.
         for j in &mut self.joints {
-            j.solve_velocities(&mut self.bodies, h);
+            j.begin_velocities(&mut self.bodies, h);
+        }
+        for _ in 0..self.joint_iters.max(1) {
+            for j in &mut self.joints {
+                j.solve_velocity_rows(&mut self.bodies, h);
+            }
+            for j in &mut self.joints {
+                j.project_velocities(&mut self.bodies);
+            }
+        }
+        for j in &mut self.joints {
+            j.end_velocities(&mut self.bodies, h);
         }
         // Engines: the gas responds to how far each piston actually moved.
         for e in &mut self.engines {
